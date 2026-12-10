@@ -57,3 +57,21 @@ show_error_codes = true
 pretty = true
 
 ignore_missing_imports = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+pythonpath = ["src"]
+
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+
+markers = [
+    "unit: isolated unit tests",
+    "integration: integration tests",
+    "gpu: tests requiring GPU",
+    "slow: long-running tests",
+]
+
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
