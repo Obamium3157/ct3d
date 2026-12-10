@@ -22,19 +22,46 @@
 
 ## Установка
 
-Нужны два окружения: сегментация (torch, TotalSegmentator) и ядро. Причины описаны в `docs/adr/`.
+Перед началом разработки необходимо установить
+
+- Python 3.11
+- uv
+- 3D Slicer
 
 ```bash
-# Ядро и CLI
-uv venv .venv && source .venv/bin/activate
-uv pip install -e ".[dev]"
-
-# Окружение сегментации
-uv venv .venv-seg
-uv pip install --python .venv-seg totalsegmentator   # версия закреплена в lock-файле
+python --version
+uv --version
 ```
 
-Для Slicer ядро ставится в его Python через `pip install -e` (инструкция будет в `docs/user-guide.md`).
+Для создания виртуального окружения и установки зависимостей выполнить:
+
+```bash
+uv sync --locked
+```
+
+Для активации окружения:
+
+```bash
+source .venv/bin/activate # linux
+
+.venv\Scripts\activate # windows
+```
+
+TotalSegmentator и PyTorch устанавливаются отдельно от основного окружения
+
+```bash
+uv venv .venv-seg --python 3.11
+```
+
+Для проверки установки:
+
+```bash
+python -c "import numpy, scipy, SimpleITK, skimage, pydicom; print('Core dependencies OK')"
+
+pytest --version
+ruff --version
+mypy --version
+```
 
 ## Быстрый старт
 
@@ -46,7 +73,7 @@ ct3d run ./dicom_folder --out ./cases/case_001 --profile standard
 
 ## Структура репозитория
 
-```
+```txt
 configs/        структуры, профили пайплайна, инструменты
 schemas/        JSON Schema форматов
 docs/           архитектура и ADR

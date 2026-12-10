@@ -1,0 +1,93 @@
+# =========================
+# Python
+# =========================
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# =========================
+# Virtual environments
+# =========================
+.venv/
+.venv-seg/
+venv/
+env/
+
+# =========================
+# uv
+# =========================
+# uv.lock НЕ игнорировать!
+# Он должен храниться в Git.
+
+
+
+# =========================
+# Ruff
+# =========================
+.ruff_cache/
+
+# =========================
+# mypy
+# =========================
+.mypy_cache/
+
+# =========================
+# pytest
+# =========================
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# =========================
+# Jupyter
+# =========================
+.ipynb_checkpoints/
+
+# =========================
+# OS
+# =========================
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# =========================
+# Logs
+# =========================
+*.log
+
+# =========================
+# Environment variables
+# =========================
+.env
+.env.*
+!.env.example
+
+# =========================
+# Medical imaging data
+# =========================
+# DICOM
+*.dcm
+*.dicom
+
+# Medical image volumes
+*.nii
+*.nii.gz
+*.mha
+*.mhd
+*.nrrd
+
+# Segmentation masks
+*.seg.nrrd
+*.seg.nii.gz
+
+# =========================
+# Temporary files
+# =========================
+*.tmp
+*.temp
+*.bak

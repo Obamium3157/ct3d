@@ -1,0 +1,77 @@
+[project]
+name = "ct3d"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [{ name = "obamium3157", email = "p_zhdanov@icloud.com" }]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=2.2.6",
+    "pydicom>=3.0.2",
+    "scikit-image>=0.25.2",
+    "scipy>=1.15.3",
+    "simpleitk>=2.5.8",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["mypy>=2.4.1", "pytest>=9.2.0", "pytest-cov>=7.1.0", "ruff>=0.17.6"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+src = ["src", "tests"]
+exclude = [".venv", ".venv-seg", "__pycache__", "build", "dist", "docs"]
+
+[tool.ruff.lint]
+select = [
+    "E",  # pycodestyle errors
+    "F",  # Pyflakes
+    "I",  # isort
+    "B",  # flake8-bugbear
+    "UP", # pyupgrade
+]
+
+ignore = []
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
+[tool.mypy]
+python_version = "3.10"
+
+mypy_path = "src"
+
+strict = true
+
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unreachable = true
+
+show_error_codes = true
+pretty = true
+
+ignore_missing_imports = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+pythonpath = ["src"]
+
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+
+markers = [
+    "unit: isolated unit tests",
+    "integration: integration tests",
+    "gpu: tests requiring GPU",
+    "slow: long-running tests",
+]
+
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
