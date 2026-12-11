@@ -14,3 +14,10 @@ def lps_ras_affine(affine: NDArray[np.float64]) -> NDArray[np.float64]:
     converted: NDArray[np.float64] = affine.copy()
     converted[:2] *= -1
     return converted
+
+
+def world_lps_ras(affine: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Convert both frames of a physical xyz mm transform between LPS and RAS."""
+    converted = lps_ras_affine(affine)
+    converted[:, :2] *= -1
+    return converted

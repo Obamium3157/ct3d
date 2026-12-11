@@ -3,6 +3,7 @@ schema_version: 1
 default_margin_mm: null
 structures:
   aorta:
+    venous_opacity: 0
     label_id: 1
     sources:
       totalseg: aorta
@@ -11,6 +12,7 @@ structures:
     color: [0.85, 0.1, 0.1]
     opacity: 0.9
   ivc:
+    venous_opacity: 0.9
     label_id: 2
     sources:
       totalseg: inferior_vena_cava
@@ -19,6 +21,7 @@ structures:
     color: [0.2, 0.4, 0.9]
     opacity: 0.9
   iliac_artery_l:
+    venous_opacity: 0
     label_id: 3
     sources:
       totalseg: iliac_artery_left
@@ -27,6 +30,7 @@ structures:
     color: [0.85, 0.1, 0.1]
     opacity: 0.9
   iliac_artery_r:
+    venous_opacity: 0
     label_id: 4
     sources:
       totalseg: iliac_artery_right
@@ -35,6 +39,7 @@ structures:
     color: [0.85, 0.1, 0.1]
     opacity: 0.9
   iliac_vein_l:
+    venous_opacity: 0.9
     label_id: 5
     sources:
       totalseg: iliac_vena_left
@@ -43,6 +48,7 @@ structures:
     color: [0.2, 0.4, 0.9]
     opacity: 0.9
   iliac_vein_r:
+    venous_opacity: 0.9
     label_id: 6
     sources:
       totalseg: iliac_vena_right
@@ -51,6 +57,7 @@ structures:
     color: [0.2, 0.4, 0.9]
     opacity: 0.9
   portal_and_splenic_veins:
+    venous_opacity: 0
     label_id: 7
     sources:
       totalseg: portal_vein_and_splenic_vein
@@ -58,7 +65,23 @@ structures:
     role: forbidden
     color: [0.45, 0.3, 0.8]
     opacity: 0.9
+  arteries_unclassified:
+    label_id: 8
+    sources: {avs: Arteries}
+    category: vessel
+    role: forbidden
+    color: [0.95, 0.22, 0.12]
+    opacity: 0.9
+  veins_unclassified:
+    venous_opacity: 1
+    label_id: 9
+    sources: {avs: Veins}
+    category: vessel
+    role: forbidden
+    color: [0.12, 0.45, 0.95]
+    opacity: 0.9
   small_bowel:
+    venous_opacity: 0.06
     label_id: 20
     sources:
       totalseg: small_bowel
@@ -68,6 +91,7 @@ structures:
     color: [0.95, 0.65, 0.33]
     opacity: 0.65
   liver:
+    venous_opacity: 0.13
     label_id: 21
     sources:
       totalseg: liver
@@ -76,6 +100,7 @@ structures:
     color: [0.65, 0.3, 0.22]
     opacity: 0.55
   spleen:
+    venous_opacity: 0.25
     label_id: 22
     sources:
       totalseg: spleen
@@ -84,6 +109,7 @@ structures:
     color: [0.6, 0.35, 0.55]
     opacity: 0.55
   kidney_l:
+    venous_opacity: 0.35
     label_id: 23
     sources:
       totalseg: kidney_left
@@ -92,6 +118,7 @@ structures:
     color: [0.7, 0.4, 0.35]
     opacity: 0.55
   kidney_r:
+    venous_opacity: 0.35
     label_id: 24
     sources:
       totalseg: kidney_right
@@ -100,6 +127,7 @@ structures:
     color: [0.7, 0.4, 0.35]
     opacity: 0.55
   gallbladder:
+    venous_opacity: 0.18
     label_id: 25
     sources:
       totalseg: gallbladder
@@ -108,6 +136,7 @@ structures:
     color: [0.4, 0.65, 0.25]
     opacity: 0.55
   stomach:
+    venous_opacity: 0.1
     label_id: 26
     sources:
       totalseg: stomach
@@ -116,6 +145,7 @@ structures:
     color: [0.85, 0.55, 0.6]
     opacity: 0.45
   pancreas:
+    venous_opacity: 0.14
     label_id: 27
     sources:
       totalseg: pancreas
@@ -140,6 +170,7 @@ structures:
     color: [0.75, 0.55, 0.3]
     opacity: 0.6
   duodenum:
+    venous_opacity: 0.12
     label_id: 30
     sources:
       totalseg: duodenum
@@ -148,6 +179,7 @@ structures:
     color: [0.95, 0.75, 0.5]
     opacity: 0.5
   colon:
+    venous_opacity: 0.06
     label_id: 31
     sources:
       totalseg: colon

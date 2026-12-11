@@ -3,7 +3,7 @@
 import os
 import zlib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, RLock
@@ -145,9 +145,33 @@ def _list_files(directory: Path) -> list[Path]:
         raise DicomReadError("Cannot list the DICOM directory") from None
 
 
-def _read_headers(paths: list[Path], cancelled: Event | None) -> list[_Slice]:
+@dataclass(repr=False)
+class _Study:
+    replacements: dict[UID, UID] = field(default_factory=dict)
+    study: UID | None = None
+    series: set[UID] = field(default_factory=set)
+    instances: set[UID] = field(default_factory=set)
+
+    def accept(self, header: Dataset, first: bool, label: str) -> None:
+        study = header.get("StudyInstanceUID")
+        if not study or (self.study is not None and study != self.study):
+            raise DicomSeriesError(f"{label}: missing or mixed StudyInstanceUID")
+        self.study = study
+        if first:
+            if header.SeriesInstanceUID in self.series:
+                raise DicomSeriesError(f"{label}: repeated SeriesInstanceUID")
+            self.series.add(header.SeriesInstanceUID)
+        instance = header.get("SOPInstanceUID")
+        if not instance or instance in self.instances:
+            raise DicomSeriesError(f"{label}: missing or duplicate SOPInstanceUID")
+        self.instances.add(instance)
+
+
+def _read_headers(
+    paths: list[Path], cancelled: Event | None, study: _Study | None = None
+) -> list[_Slice]:
     slices: list[_Slice] = []
-    uid_map: dict[UID, UID] = {}
+    uid_map: dict[UID, UID] = {} if study is None else study.replacements
     series_uid = frame_uid = None
     for number, path in enumerate(paths, start=1):
         check_cancelled(cancelled)
@@ -182,6 +206,8 @@ def _read_headers(paths: list[Path], cancelled: Event | None) -> list[_Slice]:
                 raise DicomSeriesError(f"{label}: multiple SeriesInstanceUIDs")
             if frame != frame_uid:
                 raise DicomGeometryError(f"{label}: inconsistent FrameOfReferenceUID")
+            if study is not None:
+                study.accept(header, not slices, label)
             slices.append(_read_slice(path, label, header))
         except DicomSeriesError:
             raise

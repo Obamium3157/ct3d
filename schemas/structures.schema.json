@@ -30,6 +30,20 @@
           "title": "Category",
           "type": "string"
         },
+        "venous_opacity": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Venous Opacity"
+        },
         "role": {
           "enum": [
             "target",

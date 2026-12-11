@@ -9,6 +9,22 @@ from ct3d.core.models import Grid
 COORDINATE_TOLERANCE = 1e-12
 
 
+def test_world_transform_round_trip() -> None:
+    from ct3d.core.coords import world_lps_ras
+
+    affine = np.array(
+        [
+            [0.0, 0.0, 1.0, 3.0],
+            [0.0, 1.0, 0.0, 4.0],
+            [-1.0, 0.0, 0.0, 5.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    )
+    converted = world_lps_ras(affine)
+    np.testing.assert_array_equal(converted @ [-2, -3, 7, 1], [-10, -7, 3, 1])
+    np.testing.assert_array_equal(world_lps_ras(converted), affine)
+
+
 @pytest.fixture
 def image() -> sitk.Image:
     image = sitk.Image((9, 7, 5), sitk.sitkInt16)

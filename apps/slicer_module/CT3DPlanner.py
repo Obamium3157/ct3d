@@ -11,6 +11,7 @@ from shutil import copyfileobj
 from threading import Event
 from typing import TYPE_CHECKING, Literal
 
+import ctk
 import qt
 import slicer
 from slicer.parameterNodeWrapper import parameterNodeWrapper
@@ -35,7 +36,14 @@ _PIPELINE_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "pipeline.y
 _STRUCTURES_CONFIG = _PIPELINE_CONFIG.with_name("structures.yaml")
 _DISCLAIMER = "Исследовательский и учебный инструмент. Не медицинское изделие."
 _AUTO_SOURCE = "CT3D.AutoLabelsPath"
+_VEINS = "CT3D.VenousLayer"
 _EXPORT_FORMATS = ("STL", "OBJ", "VTP", "NIfTI")
+_PHASE_NAMES = {
+    "noncontrast": "Нативная",
+    "arterial": "Артериальная",
+    "venous": "Венозная",
+    "delayed": "Отсроченная",
+}
 _PIPELINE_PHASES = {
     "00_input": (0, "Импорт КТ в кейс"),
     "00_preparation": (1, "Подготовка рабочего объёма"),
@@ -49,6 +57,16 @@ class _PreparedSegmentation:
     segmentation: slicer.vtkSegmentation
     opacities: dict[str, float]
     auto_source: Path | None
+
+
+@dataclass
+class _Phase:
+    name: str
+    volume: "Volume"
+    transform: list[list[float]] | None
+    masks: list[_PreparedSegmentation]
+    reference: bool
+    received: Event
 
 
 _SegmentInfo = tuple[str, str, int]
@@ -515,7 +533,14 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._saving_edits = False
         self._exporting = False
         self._running_pipeline = False
-        self._pipeline_events: SimpleQueue[str | PipelineMessage] = SimpleQueue()
+        self._pipeline_events: SimpleQueue[str | PipelineMessage | _Phase] = (
+            SimpleQueue()
+        )
+        self._study_nodes = []
+        self._study_reference = None
+        self._study_primary = None
+        self._venous_preview = False
+        self._study_veins = None
         self._pipeline_source: tuple[Path, bool] | None = None
         self._loading_edits = False
         self._import_cancelled = False
@@ -535,6 +560,14 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._import_timer.timeout.connect(self._finish_import)
         slicer.app.connect("aboutToQuit()", self.cleanup)
 
+        self.veins_button = qt.QPushButton("Построить 3D · органы и вены…")
+        self.veins_button.clicked.connect(self._choose_venous)
+        form.addRow(self.veins_button)
+        self.veins_view = qt.QPushButton("Только вены")
+        self.organs_view = qt.QPushButton("Органы и вены")
+        self.veins_view.clicked.connect(lambda: self._show_venous(False))
+        self.organs_view.clicked.connect(lambda: self._show_venous(True))
+        form.addRow(self.veins_view, self.organs_view)
         self.dicom_button = qt.QPushButton("Открыть папку DICOM…")
         self.dicom_button.clicked.connect(self._choose_dicom)
         self.nifti_button = qt.QPushButton("Открыть NIfTI…")
@@ -558,6 +591,9 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.save_results_button = qt.QPushButton("Сохранить результаты кейса")
         self.save_results_button.clicked.connect(self._save_results)
         form.addRow(self.export_button, self.save_results_button)
+        self.vein_export = qt.QPushButton("Экспортировать слой вен AVS…")
+        self.vein_export.clicked.connect(lambda: self._choose_export(veins=True))
+        form.addRow(self.vein_export)
         self.export_button.enabled = self.save_results_button.enabled = False
         self.export_status = qt.QLabel()
         self.export_status.wordWrap = True
@@ -583,6 +619,27 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.pipeline_button = qt.QPushButton("Запустить обработку…")
         self.pipeline_button.clicked.connect(self._start_pipeline)
         form.addRow(self.pipeline_button)
+        self.study_panel = ctk.ctkCollapsibleButton()
+        self.study_panel.text = "Несколько фаз КТ"
+        self.study_panel.collapsed = True
+        form.addRow(self.study_panel)
+        study = qt.QFormLayout(self.study_panel)
+        self.phase_paths = {}
+        for key, title in _PHASE_NAMES.items():
+            path = ctk.ctkPathLineEdit()
+            path.filters = ctk.ctkPathLineEdit.Dirs
+            self.phase_paths[key] = path
+            study.addRow(title, path)
+        self.study_reference = qt.QComboBox()
+        self.study_reference.addItems(list(_PHASE_NAMES.values()))
+        self.study_reference.setCurrentIndex(2)
+        study.addRow("Опорная фаза", self.study_reference)
+        self.study_variant = qt.QComboBox()
+        self.study_variant.addItems(["nnU-Net", "SkeletonRecall", "Без AVS"])
+        study.addRow("Сосуды AVS · fold 0", self.study_variant)
+        self.study_button = qt.QPushButton("Собрать сцену…")
+        self.study_button.clicked.connect(self._choose_study)
+        study.addRow(self.study_button)
         self.pipeline_progress = qt.QProgressBar()
         self.pipeline_progress.setRange(0, len(_PIPELINE_PHASES))
         self.pipeline_progress.setAccessibleName("Прогресс обработки")
@@ -684,6 +741,14 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 if matches:
                     node = segmentation
         self.segments_table.setSegmentationNode(node)
+        paired = node is not None and node.GetNodeReference(_VEINS) is not None
+        self.veins_view.visible = self.organs_view.visible = paired
+        self.vein_export.visible = paired
+        self.vein_export.enabled = paired and self._import is None
+        if parameters is not None and parameters.segmentation is not None:
+            veins = parameters.segmentation.GetNodeReference(_VEINS)
+            if veins is not None and veins.GetDisplayNode() is not None:
+                veins.GetDisplayNode().SetVisibility(paired)
         self.segments_table.setVisible(node is not None)
         self._update_edits_buttons(node)
         self.export_button.enabled = self._import is None and node is not None
@@ -750,6 +815,8 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.pipeline_dicom_button.enabled = ready
         self.pipeline_nifti_button.enabled = ready
         self.pipeline_profile.enabled = ready
+        self.study_panel.enabled = ready
+        self.veins_button.enabled = ready
         self.pipeline_button.enabled = ready and self._pipeline_source is not None
 
     def _choose_pipeline_source(self, *, dicom: bool) -> None:
@@ -763,6 +830,190 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self._pipeline_source = (Path(path), dicom)
             self.pipeline_source_label.text = path
             self._update_pipeline_controls()
+
+    def _choose_venous(self) -> None:
+        directory = qt.QFileDialog.getExistingDirectory(
+            self.parent, "Выберите одну венозную серию DICOM (03-venous)"
+        )
+        if directory and self._import is None:
+            self._launch_study(
+                {"venous": Path(directory)},
+                "venous",
+                Path.home() / "CT3D-results",
+                "std",
+                True,
+            )
+
+    def _show_venous(self, organs: bool) -> None:
+        from ct3d.core.config import load_structures_config
+
+        params = self._parameters or self.logic.getParameterNode()
+        primary = params.segmentation
+        if primary is None or primary.GetNodeReference(_VEINS) is None:
+            return
+        structures = load_structures_config(_STRUCTURES_CONFIG)
+        for node in (primary, primary.GetNodeReference(_VEINS)):
+            display = node.GetDisplayNode()
+            display.SetVisibility(True)
+            with slicer.util.NodeModify(display):
+                for style in structures.structures.values():
+                    sid = str(style.label_id)
+                    if node.GetSegmentation().GetSegment(sid) is None:
+                        continue
+                    opacity = style.venous_opacity
+                    visible = opacity != 0 and (organs or style.category == "vessel")
+                    display.SetSegmentVisibility(sid, visible)
+                    if opacity:
+                        display.SetSegmentOpacity3D(sid, opacity)
+        slicer.util.resetThreeDViews()
+
+    def _choose_study(self) -> None:
+        paths = {
+            p: Path(w.currentPath) for p, w in self.phase_paths.items() if w.currentPath
+        }
+        ref = list(_PHASE_NAMES)[self.study_reference.currentIndex]
+        if ref not in paths:
+            slicer.util.errorDisplay("Укажите папку опорной серии.")
+            return
+        directory = qt.QFileDialog.getExistingDirectory(
+            self.parent, "Отдельная папка результатов или прежний многофазный кейс"
+        )
+        if not directory or self._import is not None:
+            return
+        self._launch_study(
+            paths,
+            ref,
+            Path(directory),
+            ("std", "skel", None)[self.study_variant.currentIndex],
+            False,
+        )
+
+    def _launch_study(
+        self,
+        paths: dict[str, Path],
+        ref: str,
+        directory: Path,
+        variant: str | None,
+        preview: bool,
+    ) -> None:
+        self._venous_preview = preview
+        self._running_pipeline = True
+        self._pipeline_events = SimpleQueue()
+        self.pipeline_status.text = "Импорт фаз…"
+        self.pipeline_progress.setValue(0)
+        self.pipeline_progress.show()
+        for label in (self.pipeline_warnings, self.pipeline_error):
+            label.clear()
+            label.hide()
+        self._import = self._import_executor.submit(
+            self._prepare_study,
+            Path(directory),
+            paths,
+            ref,
+            self.pipeline_profile.currentText,
+            variant,
+            self._job_cancel,
+        )
+        self._show_import_progress()
+
+    def _prepare_study(
+        self,
+        directory: Path,
+        paths: dict[str, Path],
+        ref: str,
+        profile: str,
+        variant: str | None,
+        cancelled: Event,
+    ) -> Path:
+        from ct3d.core.cancellation import check_cancelled
+        from ct3d.core.case import CaseDirectory
+        from ct3d.core.config import load_structures_config
+        from ct3d.io.nifti_loader import load_nifti_volume
+        from ct3d.multiphase import run_study
+
+        if any(directory.resolve().is_relative_to(p.resolve()) for p in paths.values()):
+            raise ValueError("Выберите папку вне исходных серий.")
+        case = (
+            CaseDirectory(directory.name, root=directory.parent)
+            if (directory / "manifest.json").is_file()
+            else CaseDirectory(root=directory)
+        )
+        result = run_study(
+            case,
+            paths,
+            ref,
+            self._pipeline_config,
+            load_structures_config(_STRUCTURES_CONFIG),
+            profile,
+            cancelled,
+            self._pipeline_events.put,
+            variant,
+            require_veins=self._venous_preview,
+        )
+        for phase, path in result.volumes.items():
+            check_cancelled(cancelled)
+            volume = load_nifti_volume(path)
+            alignment = result.alignments.get(phase)
+            sources = [
+                result.organs if phase == ref else None,
+                result.vessels.get(phase),
+            ]
+            masks = [
+                self.logic.prepare_segmentation(
+                    str(mask), volume.grid, cancelled=cancelled
+                )
+                for mask in sources
+                if mask
+            ]
+            received = Event()
+            self._pipeline_events.put(
+                _Phase(
+                    phase,
+                    volume,
+                    alignment.moving_to_reference_lps_mm if alignment else None,
+                    masks,
+                    phase == ref,
+                    received,
+                )
+            )
+            while not received.wait(0.1):
+                check_cancelled(cancelled)
+            del volume, masks
+        return case.path
+
+    def _add_phase(self, phase: _Phase) -> None:
+        import numpy as np
+
+        from ct3d.core.coords import world_lps_ras
+
+        volume = self.logic.add_ct_volume(phase.volume)
+        self._study_nodes.append(volume)
+        title = _PHASE_NAMES[phase.name]
+        volume.SetName(title)
+        if phase.reference:
+            self._study_reference = volume
+        elif phase.transform is not None:
+            node = slicer.mrmlScene.AddNewNodeByClass(
+                "vtkMRMLLinearTransformNode", f"{title} · проверить совмещение"
+            )
+            self._study_nodes.append(node)
+            node.SetMatrixTransformToParent(
+                slicer.util.vtkMatrixFromArray(world_lps_ras(np.array(phase.transform)))
+            )
+            volume.SetAndObserveTransformNodeID(node.GetID())
+        else:
+            volume.SetName(f"{title} · без совмещения")
+        for mask in phase.masks:
+            node = self.logic.add_segmentation(mask, volume)
+            self._study_nodes.append(node)
+            node.GetDisplayNode().SetVisibility(False)
+            if mask.auto_source:
+                self._study_primary = node
+            elif self._venous_preview:
+                node.SetName("Вены · AVS")
+                self._study_veins = node
+            else:
+                node.SetName(f"AVS · {title} · проверить")
 
     def _start_pipeline(self) -> None:
         if not self.pipeline_button.enabled:
@@ -888,7 +1139,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         )
         self._show_import_progress()
 
-    def _choose_export(self) -> None:
+    def _choose_export(self, *, veins: bool = False) -> None:
         if not self.export_button.enabled:
             return
         directory = qt.QFileDialog.getExistingDirectory(self.parent, "Папка экспорта")
@@ -898,6 +1149,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 Path(directory),
                 None if format_name == "NIfTI" else format_name,
                 save_in_case=False,
+                veins=veins,
             )
 
     def _save_results(self) -> None:
@@ -909,11 +1161,21 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             )
 
     def _start_export(
-        self, destination: Path, mesh_format: str | None, *, save_in_case: bool
+        self,
+        destination: Path,
+        mesh_format: str | None,
+        *,
+        save_in_case: bool,
+        veins: bool = False,
     ) -> None:
         if self._parameters is None:
             return
         node, volume = self._parameters.segmentation, self._parameters.volume
+        if veins:
+            node = node.GetNodeReference(_VEINS)
+            if node is None:
+                slicer.util.errorDisplay("Нет связанного слоя вен AVS.")
+                return
         to_world = vtkMatrix4x4()
         transform = node.GetParentTransformNode()
         if transform is not None and not transform.GetMatrixTransformToWorld(to_world):
@@ -1021,7 +1283,17 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     event = self._pipeline_events.get_nowait()
                 except Empty:
                     break
-                if isinstance(event, str):
+                if isinstance(event, _Phase):
+                    try:
+                        if not self._import_cancelled:
+                            self._add_phase(event)
+                    except (ValueError, TypeError, RuntimeError, AttributeError):
+                        self.pipeline_error.text = "Не удалось добавить фазу в сцену."
+                        self.pipeline_error.show()
+                        self._cancel_import()
+                    finally:
+                        event.received.set()
+                elif isinstance(event, str):
                     completed, title = _PIPELINE_PHASES[event]
                     self.pipeline_progress.setValue(completed)
                     if not self._import_cancelled:
@@ -1138,6 +1410,48 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         )
 
     def _finish_pipeline(self, future: Future) -> None:
+        if self._study_nodes:
+            if self._import_cancelled or future.cancelled() or future.exception():
+                for node in reversed(self._study_nodes):
+                    slicer.mrmlScene.RemoveNode(node)
+            else:
+                params = self._parameters or self.logic.getParameterNode()
+                self._hide_segmentation(params.segmentation)
+                params.volume = self._study_reference
+                params.labels = None
+                params.segmentation = self._study_primary
+                if self._study_primary is not None:
+                    self._study_primary.GetDisplayNode().SetVisibility(True)
+                slicer.app.layoutManager().setLayout(
+                    slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView
+                )
+                slicer.util.setSliceViewerLayers(
+                    background=params.volume, foreground=None, label=None, fit=True
+                )
+                slicer.util.resetThreeDViews()
+                if self._venous_preview:
+                    self._study_primary.SetNodeReferenceID(
+                        _VEINS, self._study_veins.GetID()
+                    )
+                    self._update_segmentation_controls()
+                    self._show_venous(True)
+                    self.pipeline_warnings.text += (
+                        "\nВены выделены на венозной КТ. Ветви требуют проверки. "
+                        "Сохраните оба слоя через Save → MRB. Не медицинское изделие."
+                    )
+                else:
+                    self.pipeline_warnings.text += (
+                        "\nСовмещение не подтверждено. Слои AVS скрыты. "
+                        "Включайте их отдельно в Data. Не медицинское изделие."
+                    )
+                self.pipeline_warnings.show()
+            self._study_nodes.clear()
+            self._study_reference = self._study_primary = None
+        self._study_veins = None
+        self._venous_preview = False
+        if self._import_cancelled:
+            self.pipeline_status.text = "Обработка отменена."
+            return
         try:
             path = future.result()
         except CancelledError:
@@ -1179,6 +1493,14 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             slicer.util.errorDisplay("Выбранная КТ изменилась. Повторите импорт маски.")
             return
         node = self.logic.add_segmentation(prepared, reference)
+        previous = parameters.segmentation
+        if (
+            previous is not None
+            and prepared.auto_source is not None
+            and previous.GetAttribute(_AUTO_SOURCE) == str(prepared.auto_source)
+            and previous.GetNodeReference(_VEINS) is not None
+        ):
+            node.SetNodeReferenceID(_VEINS, previous.GetNodeReferenceID(_VEINS))
         self._hide_segmentation(parameters.segmentation)
         parameters.segmentation = node
         parameters.labels = None
@@ -1196,10 +1518,16 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def _hide_segmentation(node: slicer.vtkMRMLSegmentationNode | None) -> None:
         if node is not None and node.GetDisplayNode() is not None:
             node.GetDisplayNode().SetVisibility(False)
+            veins = node.GetNodeReference(_VEINS)
+            if veins is not None and veins.GetDisplayNode() is not None:
+                veins.GetDisplayNode().SetVisibility(False)
 
     def _show_on_slices(self) -> None:
         volume = self.volume_selector.currentNode()
         if volume is not None:
+            slicer.app.layoutManager().setLayout(
+                slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView
+            )
             labels = self.label_selector.currentNode()
             parameters = self._parameters or self.logic.getParameterNode()
             node = parameters.segmentation

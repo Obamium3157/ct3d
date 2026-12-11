@@ -40,6 +40,7 @@ class StructureConfig(_ConfigModel):
         Field(min_length=1, json_schema_extra=_IDENTIFIER_KEYS),
     ]
     category: _Identifier
+    venous_opacity: _Fraction | None = None
     role: Literal["target", "forbidden", "avoid", "penetrable", "neutral"]
     margin_mm: _NonNegative | None = None
     avoid_weight: _Positive | None = None

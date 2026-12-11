@@ -540,6 +540,53 @@ def check_segmentation(widget, directory: Path, image: sitk.Image) -> None:
     assert path.read_bytes() == auto_bytes
 
 
+def check_venous_preview(widget, directory: Path, image: sitk.Image) -> None:
+    """Exercise the one-series preview and save both layers without a GPU."""
+    from ct3d.core.case import CaseDirectory
+    from ct3d.multiphase import StudyResult
+
+    volume = directory / "prepared.nii.gz"
+    case = CaseDirectory(root=directory)
+    organs = case.path / "01_segmentation" / "auto_labels.nii.gz"
+    veins = directory / "veins.nii.gz"
+    for path, label in ((organs, 21), (veins, 9)):
+        pixels = np.zeros_like(sitk.GetArrayViewFromImage(image))
+        pixels[1, 1:3, 1:3] = label
+        mask = sitk.GetImageFromArray(pixels)
+        mask.CopyInformation(image)
+        sitk.WriteImage(mask, str(path))
+    result = StudyResult("venous", {"venous": volume}, organs, {"venous": veins}, {})
+    with (
+        patch("ct3d.multiphase.run_study", return_value=result) as run_study,
+        patch("ct3d.core.case.CaseDirectory", return_value=case),
+        patch("qt.QFileDialog") as dialog,
+        patch("slicer.util.errorDisplay") as error,
+    ):
+        dialog.getExistingDirectory.return_value = str(directory / "dicom")
+        widget.veins_button.click()
+        wait_for_import(widget)
+        error.assert_not_called()
+        assert run_study.call_args.args[1] == {"venous": directory / "dicom"}
+        assert run_study.call_args.kwargs["require_veins"]
+    layout = slicer.app.layoutManager()
+    assert layout.layout == slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView
+    layout.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutOneUp3DView)
+    widget.show_button.click()
+    assert layout.layout == slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView
+    scene_path = str(directory / "venous.mrb")
+    assert slicer.util.saveScene(scene_path)
+    slicer.mrmlScene.Clear(0)
+    assert slicer.util.loadScene(scene_path)
+    node = widget.logic.getParameterNode().segmentation
+    layer = node.GetNodeReference("CT3D.VenousLayer")
+    assert widget.vein_export.enabled
+    widget.veins_view.click()
+    assert not node.GetDisplayNode().GetSegmentVisibility("21")
+    assert layer.GetDisplayNode().GetSegmentVisibility("9")
+    widget.organs_view.click()
+    assert node.GetDisplayNode().GetSegmentVisibility("21")
+
+
 def run() -> None:
     """Check core imports, module activation, slice layers and MRML persistence."""
     from ct3d.core.config import load_pipeline_config
@@ -633,6 +680,7 @@ def run() -> None:
             wait_for_import(widget)
             error_display.assert_called_once()
         assert widget.volume_selector.currentNode() == previous
+        check_venous_preview(widget, directory, image)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 | Компонент | Лицензия и источник |
 | --- | --- |
+| AVS 1.0.0, веса для двух фаз, fold 0 | [Zenodo, Apache-2.0](https://zenodo.org/records/18712077), [код и описание авторов](https://github.com/LERCO-FNO/Abdominal-Vessels-Segmentation). Только исследовательский режим. [SHA-256 и установка](docs/multiphase.md) |
 | TotalSegmentator 2.18.0 | [Apache-2.0](https://github.com/wasserth/TotalSegmentator/blob/v2.18.0/LICENSE) |
 | nnU-Net v2 | [Apache-2.0](https://github.com/MIC-DKFZ/nnUNet/blob/master/LICENSE) |
 | PyTorch 2.7.1 | [BSD-3-Clause](https://github.com/pytorch/pytorch/blob/v2.7.1/LICENSE) |

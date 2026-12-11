@@ -404,3 +404,57 @@ def test_invalid_uid_is_not_reported(
     assert "PHI_MARKER" not in str(exc.value)
     assert "PHI_MARKER" not in caplog.text
     assert all("PHI_MARKER" not in str(warning.message) for warning in recwarn)
+
+
+def test_study_phases(series: Path, tmp_path: Path) -> None:
+    from ct3d.io.study import import_study
+
+    phases = {"venous": series}
+    for phase in ("arterial", "delayed", "noncontrast"):
+        folder = tmp_path / phase
+        folder.mkdir()
+        phases[phase] = folder
+        uid = generate_uid()
+        for path in series.iterdir():
+            ds = dcmread(path)
+            ds.SeriesInstanceUID = uid
+            ds.SOPInstanceUID = generate_uid()
+            ds.save_as(folder / path.name, enforce_file_format=True)
+    (series / "case_old").mkdir()
+    (series / "case_old" / "bad.dcm").write_bytes(b"bad")
+    case = CaseDirectory(root=tmp_path / "cases")
+    folder = import_study(case, phases)
+    assert load_case_volume(case).grid == load_dicom_series(series).grid
+    assert len(list(folder.glob("*.nii.gz"))) == 4
+    assert ds.StudyInstanceUID not in (case.path / "manifest.json").read_text()
+    (series / "a.dcm").rename(series / "zz.dcm")
+    assert import_study(case, phases) == folder
+    assert len(case.read_manifest().stages["00_input"].runs) == 1
+    with pytest.raises(DicomSeriesError, match="SeriesInstanceUID"):
+        import_study(case, dict(phases, arterial=series))
+    with pytest.raises(DicomSeriesError, match="phase"):
+        import_study(case, {"unknown": series})
+    path = phases["arterial"] / "m.dcm"
+    ds = dcmread(path)
+    ds.StudyInstanceUID = generate_uid()
+    ds.save_as(path)
+    with pytest.raises(DicomSeriesError, match="StudyInstanceUID"):
+        import_study(case, phases)
+    assert case.read_manifest().stages["00_input"].current == folder.name
+
+
+def test_study_duplicate_and_gap(series: Path, tmp_path: Path) -> None:
+    from ct3d.io.study import import_study
+
+    case = CaseDirectory(root=tmp_path / "cases")
+    ds = dcmread(series / "a.dcm")
+    ds.ImagePositionPatient = [5.5, 20, -40]
+    ds.save_as(series / "extra.dcm")
+    with pytest.raises(DicomSeriesError, match="SOPInstanceUID"):
+        import_study(case, {"arterial": series})
+    ds.SOPInstanceUID = generate_uid()
+    ds.save_as(series / "extra.dcm", enforce_file_format=True)
+    (series / "m.dcm").unlink()
+    with pytest.raises(DicomGeometryError, match="irregular"):
+        import_study(case, {"arterial": series})
+    assert not case.read_manifest().stages
