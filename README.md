@@ -47,11 +47,9 @@ source .venv/bin/activate # linux
 .venv\Scripts\activate # windows
 ```
 
-TotalSegmentator и PyTorch устанавливаются отдельно от основного окружения
-
-```bash
-uv venv .venv-seg --python 3.11
-```
+TotalSegmentator и PyTorch устанавливаются в отдельное окружение `.venv-seg`.
+Команды установки для CUDA и CPU, загрузки весов и тестового запуска приведены в
+[руководстве по окружению сегментации](docs/segmentation-environment.md).
 
 Для проверки установки:
 

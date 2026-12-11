@@ -1,0 +1,37 @@
+[project]
+name = "ct3d-segmentation"
+version = "0.1.0"
+requires-python = "==3.11.*"
+dependencies = ["totalsegmentator==2.18.0", "torch==2.7.1", "torchvision==0.22.1"]
+
+[project.optional-dependencies]
+cpu = ["torch==2.7.1", "torchvision==0.22.1"]
+cuda = ["torch==2.7.1", "torchvision==0.22.1"]
+
+[tool.uv]
+package = false
+environments = [
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }]]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu128", extra = "cuda" },
+    { index = "pytorch-cpu", extra = "cpu" },
+]
+torchvision = [
+    { index = "pytorch-cu128", extra = "cuda" },
+    { index = "pytorch-cpu", extra = "cpu" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
