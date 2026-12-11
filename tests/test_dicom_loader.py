@@ -8,6 +8,7 @@ from pydicom import dcmread
 from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 
+from ct3d.core.models import Volume
 from ct3d.io.anonymize import anonymize_ct_header
 from ct3d.io.dicom_loader import (
     DicomGeometryError,
@@ -242,10 +243,13 @@ def test_import_publishes_only_anonymized_volume(
     assert "PHI_MARKER" not in manifest.model_dump_json()
     assert ds.SeriesInstanceUID not in manifest.model_dump_json()
     volume_path = case.path / "00_input" / run.run_id / "volume.nii.gz"
+    fixed_path = case.path / "00_input" / "volume.nii.gz"
+    assert fixed_path.read_bytes() == volume_path.read_bytes()
     assert {path for path in case.path.rglob("*") if path.is_file()} == {
         case.path / "manifest.json",
         case.path / ".manifest.lock",
         volume_path,
+        fixed_path,
     }
 
     image = sitk.ReadImage(str(volume_path))
@@ -260,6 +264,49 @@ def test_import_publishes_only_anonymized_volume(
     metadata = " ".join(image.GetMetaData(key) for key in image.GetMetaDataKeys())
     assert "PHI_MARKER" not in metadata
     assert ds.SeriesInstanceUID not in metadata
+
+
+def test_dicom_conversion_preserves_hu_and_grid_at_fixed_path(
+    series: Path, tmp_path: Path
+) -> None:
+    case = import_dicom_series(series, root=tmp_path / "cases")
+    image = sitk.ReadImage(str(case.path / "00_input" / "volume.nii.gz"))
+    assert image.GetPixelID() == sitk.sitkInt16
+    assert image.GetSize() == (4, 2, 3)
+    assert image.GetDirection() == pytest.approx((0, 0, -1, 1, 0, 0, 0, -1, 0))
+    grid = Volume(image).grid
+    assert grid.spacing == pytest.approx((2.5, 0.8, 0.6))
+    assert grid.index_to_physical((0, 0, 0)) == pytest.approx((13, 20, -40))
+    assert grid.index_to_physical((2, 1, 3)) == pytest.approx((8, 21.8, -40.8))
+    # SimpleITK returns the pixels in NumPy (z, y, x) order.
+    expected_hu = np.array(
+        [
+            np.arange(8).reshape((2, 4)) - 1024,
+            np.arange(8).reshape((2, 4)) * 2 - 824,
+            np.arange(8).reshape((2, 4)) * 3 - 424,
+        ],
+        dtype=np.int16,
+    )
+    np.testing.assert_array_equal(sitk.GetArrayFromImage(image), expected_hu)
+
+
+def test_dicom_conversion_rejects_changed_nifti_header(
+    series: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_image = sitk.WriteImage
+
+    def write_with_shifted_origin(image: sitk.Image, path: str) -> None:
+        shifted = sitk.Image(image)
+        shifted.SetOrigin((0, 0, 0))
+        write_image(shifted, path)
+
+    monkeypatch.setattr(sitk, "WriteImage", write_with_shifted_origin)
+    root = tmp_path / "cases"
+    with pytest.raises(
+        DicomGeometryError, match="saved NIfTI volume changes the CT grid"
+    ):
+        import_dicom_series(series, root=root)
+    assert not list(root.rglob("*.nii.gz"))
 
 
 def test_import_does_not_publish_a_grid_changed_by_nifti(

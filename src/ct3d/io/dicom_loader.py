@@ -1,8 +1,12 @@
 """Read a classic single-frame CT series into a volume in LPS millimetres."""
 
+import os
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from shutil import copyfileobj
+from tempfile import TemporaryDirectory
 from threading import RLock
 from typing import Protocol
 
@@ -16,12 +20,14 @@ from pydicom.pixels.utils import pixel_array
 from pydicom.uid import UID, CTImageStorage, MediaStorageDirectoryStorage
 
 from ct3d.core.case import CaseDirectory
+from ct3d.core.grid import _ImageGetters
 from ct3d.core.models import Volume
 from ct3d.io.anonymize import CT_HEADER_TAGS, anonymize_ct_header
 
 # Absolute tolerances for rounded DICOM decimal strings.
 _POSITION_ATOL_MM = 1e-3
 _DIRECTION_ATOL = 1e-5
+_VOLUME_FILENAME = "volume.nii.gz"
 # Pydicom's strict-reading setting is process-wide. Serialize our reads while
 # it is active so invalid values raise instead of being logged verbatim.
 _DICOM_READ_LOCK = RLock()
@@ -54,6 +60,13 @@ class _ImageGeometrySetters(Protocol):
     def SetSpacing(self, spacing: tuple[float, ...]) -> None: ...
     def SetOrigin(self, origin: tuple[float, ...]) -> None: ...
     def SetDirection(self, direction: tuple[float, ...]) -> None: ...
+
+
+class _ImageHeaderReader(_ImageGetters, Protocol):
+    """Typed signatures for reading SimpleITK image information."""
+
+    def SetFileName(self, filename: str) -> None: ...
+    def ReadImageInformation(self) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -269,12 +282,51 @@ def _load_dicom_files(paths: list[Path]) -> Volume:
     return Volume(image)
 
 
+def _write_nifti(volume: Volume, path: Path) -> None:
+    """Write int16 HU and verify the NIfTI header in LPS mm."""
+    direction = volume.grid.direction
+    if not np.allclose(
+        direction.T @ direction, np.eye(3), rtol=0, atol=_DIRECTION_ATOL
+    ):
+        raise DicomGeometryError(
+            "The NIfTI writer cannot preserve the non-orthogonal CT grid"
+        )
+    reader_factory: Callable[[], _ImageHeaderReader] = sitk.ImageFileReader
+    reader = reader_factory()
+    try:
+        sitk.WriteImage(volume.image, str(path))
+        reader.SetFileName(str(path))
+        reader.ReadImageInformation()
+    except RuntimeError as error:
+        raise DicomReadError(
+            "Cannot write or read back 00_input/volume.nii.gz"
+        ) from error
+    # Inspect the saved header without allocating a second full CT volume.
+    source: _ImageGetters = volume.image
+    if reader.GetPixelID() != sitk.sitkInt16:
+        raise DicomReadError("The saved NIfTI volume is not scalar int16 HU")
+    if (
+        reader.GetSize() != source.GetSize()
+        or not np.allclose(
+            reader.GetOrigin(), source.GetOrigin(), rtol=0, atol=_POSITION_ATOL_MM
+        )
+        or not np.allclose(
+            reader.GetSpacing(), source.GetSpacing(), rtol=0, atol=_POSITION_ATOL_MM
+        )
+        or not np.allclose(
+            reader.GetDirection(), source.GetDirection(), rtol=0, atol=_DIRECTION_ATOL
+        )
+    ):
+        raise DicomGeometryError("The saved NIfTI volume changes the CT grid")
+
+
 def import_dicom_series(
     directory: str | Path, *, root: str | Path = "cases"
 ) -> CaseDirectory:
     """Create a pseudonymous case and publish its scalar int16 CT in LPS mm.
 
-    The manifest identifies the published NIfTI run. Sources are read only.
+    The manifest identifies the published NIfTI run. A copy of the imported
+    volume is also available at 00_input/volume.nii.gz. Sources are read only.
     Raises DicomSeriesError for invalid or unsupported input, including a
     grid whose direction the NIfTI writer would change. I/O errors propagate.
     """
@@ -282,21 +334,25 @@ def import_dicom_series(
     case = CaseDirectory(root=root)
 
     def write_volume(workspace: Path) -> None:
-        volume = _load_dicom_files(paths)
-        direction = volume.grid.direction
-        if not np.allclose(
-            direction.T @ direction, np.eye(3), rtol=0, atol=_DIRECTION_ATOL
-        ):
-            raise DicomGeometryError(
-                "The NIfTI writer cannot preserve the non-orthogonal CT grid"
-            )
-        sitk.WriteImage(volume.image, str(workspace / "volume.nii.gz"))
+        _write_nifti(_load_dicom_files(paths), workspace / _VOLUME_FILENAME)
 
-    case.run_stage(
+    run_directory = case.run_stage(
         "00_input",
         write_volume,
-        version="1",
+        version="2",
         inputs={f"file_{index}": path for index, path in enumerate(paths, start=1)},
         parameters={},
     )
+    input_directory = run_directory.parent
+    # Install the copy in the fresh case only after it has been fully written.
+    with TemporaryDirectory(prefix=".volume-", dir=input_directory) as temporary:
+        temporary_volume = Path(temporary) / _VOLUME_FILENAME
+        with (
+            (run_directory / _VOLUME_FILENAME).open("rb") as source,
+            temporary_volume.open("wb") as destination,
+        ):
+            copyfileobj(source, destination)
+            destination.flush()
+            os.fsync(destination.fileno())
+        temporary_volume.rename(input_directory / _VOLUME_FILENAME)
     return case
