@@ -14,6 +14,7 @@ from ct3d.core.config import ComposeConfig, load_pipeline_config, load_structure
 from ct3d.core.grid import Grid
 from ct3d.core.models import LabelMap
 from ct3d.pipeline import (
+    build_case_meshes,
     edit_versions,
     load_case_edits,
     postprocess_case,
@@ -242,6 +243,11 @@ def test_postprocess_reads_current_and_legacy_slicer_edits(tmp_path: Path) -> No
     assert json.loads((effective / "labels.json").read_text(encoding="utf-8"))[
         "names"
     ] == {"1": names[1], "20": names[20]}
+    meshes = build_case_meshes(case)
+    assert {path.name for path in meshes.glob("*.vtp")} == {
+        "label_1.vtp",
+        "label_20.vtp",
+    }
 
     restore_edits(case, legacy.name)
     assert edit_versions(auto) == (legacy / "edits.nrrd", current)
@@ -250,3 +256,24 @@ def test_postprocess_reads_current_and_legacy_slicer_edits(tmp_path: Path) -> No
     assert json.loads((effective / "labels.json").read_text(encoding="utf-8"))[
         "names"
     ] == {"1": names[1], "20": names[20]}
+    meshes = build_case_meshes(case)
+    assert {path.name for path in meshes.glob("*.vtp")} == {"label_20.vtp"}
+
+
+def test_meshes_follow_effective_labels_after_edit_and_restore(tmp_path: Path) -> None:
+    case = CaseDirectory(root=tmp_path)
+    _publish_auto(case, [1, 0])
+    baseline = save_edits(case, LabelMap(_image([-1, -1]), {}))
+    postprocess_case(case)
+    original_meshes = build_case_meshes(case)
+    assert {path.name for path in original_meshes.glob("*.vtp")} == {"label_1.vtp"}
+
+    save_edits(case, LabelMap(_image([0, 2]), {2: "manual"}))
+    postprocess_case(case)
+    edited_meshes = build_case_meshes(case)
+    assert edited_meshes != original_meshes
+    assert {path.name for path in edited_meshes.glob("*.vtp")} == {"label_2.vtp"}
+
+    restore_edits(case, baseline.name)
+    postprocess_case(case)
+    assert build_case_meshes(case) == original_meshes

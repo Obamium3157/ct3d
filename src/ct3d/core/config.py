@@ -44,8 +44,21 @@ class StructureConfig(_ConfigModel):
     margin_mm: _NonNegative | None = None
     avoid_weight: _Positive | None = None
     traversal_cost: _NonNegative | None = None
-    color: Annotated[list[_Fraction], Field(min_length=3, max_length=3)] | None = None
-    opacity: _Fraction | None = None
+    color: (
+        Annotated[
+            list[_Fraction],
+            Field(
+                min_length=3, max_length=3, description="Normalized RGB for display."
+            ),
+        ]
+        | None
+    ) = None
+    opacity: (
+        Annotated[
+            _Fraction, Field(description="Display opacity: 0 transparent, 1 opaque.")
+        ]
+        | None
+    ) = None
 
     @model_validator(mode="after")
     def _validate_role_parameters(self) -> "StructureConfig":
@@ -144,12 +157,29 @@ class PostprocessConfig(_ConfigModel):
     smoothing: SmoothingConfig
 
 
+class MeshSmoothingConfig(_ConfigModel):
+    """Uniform Laplacian smoothing settings for mesh vertices."""
+
+    enabled: bool = False
+    iterations: Annotated[int, Field(ge=1)] = 5
+    relaxation: Annotated[float, Field(gt=0, le=0.5)] = 0.3
+
+
+class MeshDecimationConfig(_ConfigModel):
+    """Triangle cap and surface deviation budget for a single mesh."""
+
+    max_triangles: Annotated[int, Field(ge=1)] | None = None
+    max_surface_error_mm: _NonNegative = 1.0
+
+
 class PipelineConfig(_VersionedConfig):
-    """Segmentation profiles and shared postprocessing parameters."""
+    """Segmentation profiles and shared postprocessing and meshing parameters."""
 
     default_profile: _ProfileName
     profiles: SegmentationProfiles
     postprocess: PostprocessConfig
+    mesh_smoothing: MeshSmoothingConfig = Field(default_factory=MeshSmoothingConfig)
+    mesh_decimation: MeshDecimationConfig = Field(default_factory=MeshDecimationConfig)
 
 
 class _MappingError(MarkedYAMLError):
@@ -232,5 +262,5 @@ def load_structures_config(
 
 
 def load_pipeline_config(path: str | Path = "configs/pipeline.yaml") -> PipelineConfig:
-    """Load profiles and postprocessing from YAML or raise ConfigError."""
+    """Load pipeline settings from YAML or raise ConfigError."""
     return _load_config(path, PipelineConfig)

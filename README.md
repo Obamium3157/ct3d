@@ -209,6 +209,57 @@ image = volume.image
 Slicer --testing --python-script "<путь к репозиторию>/tests/smoke_ct3d_planner.py" --additional-module-paths "<путь к репозиторию>/apps/slicer_module"
 ```
 
+## Построение и экспорт мешей в VTP
+
+Для кейса с опубликованной эффективной маской вызовите
+`build_case_meshes(case)` из `ct3d.pipeline`. Функция возвращает каталог
+`04_meshes/<run_id>/` с отдельным файлом `label_<id>.vtp` для каждой
+структуры. ID соответствует метке эффективной маски.
+
+Чтобы открыть отдельную модель в 3D Slicer, выберите **Add Data**, укажите
+файл VTP и загрузите его как **Model**. Для этого достаточно самого файла.
+Вершины сохранены в физических координатах LPS в миллиметрах. 3D Slicer
+читает поле `SPACE` и переводит координаты во внутреннюю систему RAS.
+
+Чтобы ограничить число
+треугольников в каждом меше, задайте `mesh_decimation.max_triangles` в
+`configs/pipeline.yaml`. `mesh_decimation.max_surface_error_mm` задаёт допуск
+децимации в миллиметрах. Если оба условия одновременно выполнить не удаётся,
+этап завершится ошибкой без публикации нового запуска.
+
+Включите `mesh_smoothing.enabled` в `configs/pipeline.yaml`, чтобы рядом с
+`label_<id>.vtp` сохранялся `label_<id>_smoothed.vtp`. Там же задаются
+`iterations` и `relaxation`.
+[Формат результатов и настройки](docs/architecture.md#92-децимация-сглаживание-и-публикация-мешей).
+
+### Цвет и прозрачность в 3D Slicer
+
+В [`configs/structures.yaml`](configs/structures.yaml) задайте для каждой
+структуры `color` (три компоненты RGB от 0 до 1) и `opacity`
+(0 — полностью прозрачная, 1 — непрозрачная). Чтобы использовать другую
+палитру, сохраните копию файла с нужными значениями и передайте её путь.
+
+Откройте нужные VTP из одного каталога запуска через **Add Data** как модели.
+В консоли Python приложения 3D Slicer выполните следующий код, подставив свои
+пути. Для чтения YAML в Python Slicer нужны PyYAML и Pydantic из зависимостей ct3d.
+
+```python
+import sys
+from pathlib import Path
+
+repo = Path(r"C:\path\to\ct3d")
+sys.path[:0] = [str(repo), str(repo / "src")]
+from apps.slicer_module.structure_display import apply_structure_styles
+
+mesh_run = Path(r"C:\path\to\case\04_meshes\run_id")
+apply_structure_styles(mesh_run, repo / "configs" / "structures.yaml")
+```
+
+Функция возвращает число обновлённых моделей. После правки YAML вызовите
+её ещё раз, чтобы обновить текущую сцену без повторной загрузки или построения
+мешей. Если параметр отсутствует, равен `null` или метки нет в справочнике,
+соответствующие настройки модели сохраняются.
+
 ## Структура репозитория
 
 ```txt

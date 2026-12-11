@@ -124,9 +124,23 @@ class Grid:
         ValueError if the index does not have three components.
         """
         z, y, x = idx
-        offset_xyz = np.multiply((x, y, z), self.spacing[::-1])
-        x, y, z = self.origin + self.direction @ offset_xyz
+        points = self.indices_to_physical(np.array([[z, y, x]], dtype=np.float64))
+        x, y, z = points[0]
         return float(x), float(y), float(z)
+
+    def indices_to_physical(
+        self, indices_zyx: NDArray[np.float64]
+    ) -> NDArray[np.float64]:
+        """Map an (N, 3) array of continuous (z, y, x) indices to LPS (x, y, z) mm.
+
+        Indices may lie outside the image. Raises ValueError for an invalid shape.
+        """
+        if indices_zyx.ndim != 2 or indices_zyx.shape[1] != 3:
+            raise ValueError("indices must have shape (N, 3) in (z, y, x) order")
+        offsets_xyz = np.multiply(indices_zyx[:, ::-1], self.spacing[::-1])
+        points_lps_mm: NDArray[np.float64] = np.matmul(offsets_xyz, self.direction.T)
+        points_lps_mm += self.origin
+        return points_lps_mm
 
     def physical_to_index(
         self, pt: tuple[float, float, float]

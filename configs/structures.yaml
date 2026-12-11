@@ -65,8 +65,8 @@ structures:
     category: organ
     role: avoid
     avoid_weight: 5.0
-    color: [0.95, 0.65, 0.45]
-    opacity: 0.45
+    color: [0.95, 0.65, 0.33]
+    opacity: 0.65
   liver:
     label_id: 21
     sources:
