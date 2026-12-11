@@ -83,6 +83,7 @@
         "color": {
           "anyOf": [
             {
+              "description": "Normalized RGB for display.",
               "items": {
                 "maximum": 1,
                 "minimum": 0,
@@ -102,6 +103,7 @@
         "opacity": {
           "anyOf": [
             {
+              "description": "Display opacity: 0 transparent, 1 opaque.",
               "maximum": 1,
               "minimum": 0,
               "type": "number"

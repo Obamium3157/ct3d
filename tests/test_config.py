@@ -110,6 +110,8 @@ def test_pipeline_rejects_invalid_fields(
         ("avoid_weight: 5.0", "", "requires avoid_weight"),
         ("role: avoid", "role: penetrable", "requires traversal_cost"),
         ("opacity: 0.9", "opacity: 1.1", r"structures\.aorta\.opacity"),
+        ("[0.85, 0.1, 0.1]", "[0.85, 0.1]", r"structures\.aorta\.color"),
+        ("[0.85, 0.1, 0.1]", "[0.85, -0.1, 0.1]", r"structures\.aorta\.color\.1"),
         ("  aorta:", "  Aorta:", r"structures\.Aorta"),
     ],
 )

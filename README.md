@@ -125,6 +125,34 @@ image = volume.image
 `iterations` и `relaxation`.
 [Формат результатов и настройки](docs/architecture.md#92-децимация-сглаживание-и-публикация-мешей).
 
+### Цвет и прозрачность в 3D Slicer
+
+В [`configs/structures.yaml`](configs/structures.yaml) задайте для каждой
+структуры `color` (три компоненты RGB от 0 до 1) и `opacity`
+(0 — полностью прозрачная, 1 — непрозрачная). Чтобы использовать другую
+палитру, сохраните копию файла с нужными значениями и передайте её путь.
+
+Откройте нужные VTP из одного каталога запуска через **Add Data** как модели.
+В консоли Python приложения 3D Slicer выполните следующий код, подставив свои
+пути. Для чтения YAML в Python Slicer нужны PyYAML и Pydantic из зависимостей ct3d.
+
+```python
+import sys
+from pathlib import Path
+
+repo = Path(r"C:\path\to\ct3d")
+sys.path[:0] = [str(repo), str(repo / "src")]
+from apps.slicer_module.structure_display import apply_structure_styles
+
+mesh_run = Path(r"C:\path\to\case\04_meshes\run_id")
+apply_structure_styles(mesh_run, repo / "configs" / "structures.yaml")
+```
+
+Функция возвращает число обновлённых моделей. После правки YAML вызовите
+её ещё раз, чтобы обновить текущую сцену без повторной загрузки или построения
+мешей. Если параметр отсутствует, равен `null` или метки нет в справочнике,
+соответствующие настройки модели сохраняются.
+
 ## Структура репозитория
 
 ```txt

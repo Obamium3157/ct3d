@@ -44,8 +44,21 @@ class StructureConfig(_ConfigModel):
     margin_mm: _NonNegative | None = None
     avoid_weight: _Positive | None = None
     traversal_cost: _NonNegative | None = None
-    color: Annotated[list[_Fraction], Field(min_length=3, max_length=3)] | None = None
-    opacity: _Fraction | None = None
+    color: (
+        Annotated[
+            list[_Fraction],
+            Field(
+                min_length=3, max_length=3, description="Normalized RGB for display."
+            ),
+        ]
+        | None
+    ) = None
+    opacity: (
+        Annotated[
+            _Fraction, Field(description="Display opacity: 0 transparent, 1 opaque.")
+        ]
+        | None
+    ) = None
 
     @model_validator(mode="after")
     def _validate_role_parameters(self) -> "StructureConfig":
