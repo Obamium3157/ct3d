@@ -106,5 +106,3 @@ tests/          тесты на синтетических фантомах
 | [`docs/adr/`](docs/adr/)                       | Записи об архитектурных решениях          |
 | [`docs/conventions.md`](docs/conventions.md)   | Соглашения: координаты, имена, тесты, git |
 | [`AGENTS.md`](AGENTS.md)                       | Точка входа для ИИ-агентов                |
-
-br
