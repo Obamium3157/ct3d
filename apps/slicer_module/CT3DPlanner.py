@@ -4,8 +4,10 @@ import logging
 from collections.abc import Callable
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
 from queue import Empty, SimpleQueue
+from shutil import copyfileobj
 from threading import Event
 from typing import TYPE_CHECKING, Literal
 
@@ -21,6 +23,9 @@ from slicer.util import VTKObservationMixin
 from vtk import vtkCommand, vtkMatrix4x4
 
 if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
+
     from ct3d.core.config import PipelineConfig
     from ct3d.core.grid import Grid
     from ct3d.core.models import Volume
@@ -30,6 +35,7 @@ _PIPELINE_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "pipeline.y
 _STRUCTURES_CONFIG = _PIPELINE_CONFIG.with_name("structures.yaml")
 _DISCLAIMER = "Исследовательский и учебный инструмент. Не медицинское изделие."
 _AUTO_SOURCE = "CT3D.AutoLabelsPath"
+_EXPORT_FORMATS = ("STL", "OBJ", "VTP", "NIfTI")
 _PIPELINE_PHASES = {
     "00_input": (0, "Импорт КТ в кейс"),
     "00_preparation": (1, "Подготовка рабочего объёма"),
@@ -148,8 +154,10 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
         )
 
     @staticmethod
-    def ct_grid(volume: slicer.vtkMRMLScalarVolumeNode) -> "Grid":
-        """Snapshot the CT voxel grid in local LPS mm on the scene thread."""
+    def ct_grid(
+        volume: slicer.vtkMRMLScalarVolumeNode, to_world: vtkMatrix4x4 | None = None
+    ) -> "Grid":
+        """Snapshot the CT grid in LPS mm, applying a supplied RAS transform."""
         import numpy as np
 
         from ct3d.core.coords import lps_ras_affine
@@ -157,6 +165,8 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
 
         ijk_to_ras = vtkMatrix4x4()
         volume.GetIJKToRASMatrix(ijk_to_ras)
+        if to_world is not None:
+            vtkMatrix4x4.Multiply4x4(to_world, ijk_to_ras, ijk_to_ras)
         affine = lps_ras_affine(slicer.util.arrayFromVTKMatrix(ijk_to_ras))
         axes = affine[:3, :3]
         spacing = np.linalg.norm(axes, axis=0)
@@ -239,9 +249,10 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
         return _PreparedSegmentation(grid, segmentation, opacities, auto_source)
 
     @staticmethod
-    def snapshot_layers(node: slicer.vtkMRMLSegmentationNode) -> list[_Layer]:
-        """Copy each shared binary labelmap layer once on the scene thread."""
-        segmentation = node.GetSegmentation()
+    def snapshot_layers(
+        segmentation: slicer.vtkSegmentation, *, copy_images: bool = True
+    ) -> list[_Layer]:
+        """Group segments by shared label layer, copying live images once."""
         representation = (
             slicer.vtkSegmentationConverter.GetBinaryLabelmapRepresentationName()
         )
@@ -254,9 +265,11 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
                 continue
             key = image.GetAddressAsString("")
             if key not in layers:
-                copy = slicer.vtkOrientedImageData()
-                copy.DeepCopy(image)
-                layers[key] = (copy, [])
+                if copy_images:
+                    copy = slicer.vtkOrientedImageData()
+                    copy.DeepCopy(image)
+                    image = copy
+                layers[key] = (image, [])
             layers[key][1].append(
                 (segment_id, segment.GetName(), segment.GetLabelValue())
             )
@@ -267,20 +280,25 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
         path: Path, grid: "Grid", layers: list[_Layer], cancelled: Event
     ) -> Path:
         """Project detached binary layers onto the local CT grid and save them."""
-        from vtk.util.numpy_support import vtk_to_numpy
-
         from ct3d.core.config import load_structures_config
         from ct3d.pipeline import save_case_edits
-        from ct3d.postprocess.merge import merge_edit_layers
 
         structures = load_structures_config(_STRUCTURES_CONFIG)
-        ids = {
-            str(style.label_id): style.label_id
-            for style in structures.structures.values()
-        }
-        by_name = {
-            name: style.label_id for name, style in structures.structures.items()
-        }
+        names = {style.label_id: name for name, style in structures.structures.items()}
+        modified = CT3DPlannerLogic._flatten_layers(grid, layers, names, cancelled)
+        layers.clear()
+        return save_case_edits(path, modified, grid, structures, cancelled=cancelled)
+
+    @staticmethod
+    def _flatten_layers(
+        grid: "Grid", layers: list[_Layer], names: dict[int, str], cancelled: Event
+    ) -> "NDArray[np.int16]":
+        from vtk.util.numpy_support import vtk_to_numpy
+
+        from ct3d.postprocess.merge import merge_edit_layers
+
+        ids = {str(label): label for label in names}
+        by_name = {name: label for label, name in names.items()}
         reference = slicer.vtkOrientedImageData()
         reference.SetDimensions(*grid.size[::-1])
         reference.SetGeometryFromImageToWorldMatrix(_ijk_to_ras(grid))
@@ -307,9 +325,148 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
                     ],
                 )
 
-        modified = merge_edit_layers(grid, aligned_layers())
-        layers.clear()
-        return save_case_edits(path, modified, grid, structures, cancelled=cancelled)
+        return merge_edit_layers(grid, aligned_layers())
+
+    @staticmethod
+    def export_results(
+        destination: Path,
+        segmentation: slicer.vtkSegmentation,
+        to_world: vtkMatrix4x4,
+        grids: tuple["Grid", "Grid"] | None,
+        mesh_format: str | None,
+        cancelled: Event,
+        *,
+        save_in_case: bool,
+    ) -> Path:
+        """Export detached scene data in world LPS mm on the worker thread."""
+        from ct3d.core.config import load_structures_config
+        from ct3d.io.export import publish_export, write_label_export
+        from ct3d.pipeline import segmentation_case_path
+
+        if save_in_case:
+            case = segmentation_case_path(destination)
+            if case is None:
+                raise ValueError("Исходный кейс CT3D недоступен.")
+            destination = case / "exports"
+        structures = load_structures_config(_STRUCTURES_CONFIG)
+        names = {style.label_id: name for name, style in structures.structures.items()}
+
+        def write_outputs(workspace: Path) -> None:
+            if grids is not None:
+                local_grid, world_grid = grids
+                converter = slicer.vtkSegmentationConverter
+                binary = converter.GetBinaryLabelmapRepresentationName()
+                if (
+                    segmentation.GetNumberOfSegments()
+                    and not segmentation.CreateRepresentation(binary)
+                ):
+                    raise ValueError("Не удалось получить бинарные маски сегментов.")
+                layers = CT3DPlannerLogic.snapshot_layers(
+                    segmentation, copy_images=False
+                )
+                pixels = CT3DPlannerLogic._flatten_layers(
+                    local_grid, layers, names, cancelled
+                )
+                write_label_export(
+                    workspace, pixels, world_grid, names, cancelled=cancelled
+                )
+            if mesh_format is not None:
+                count = CT3DPlannerLogic._write_meshes(
+                    workspace, segmentation, to_world, mesh_format, names, cancelled
+                )
+                if count == 0 and grids is None:
+                    raise ValueError("В сегментации нет непустых 3D-поверхностей.")
+
+        return publish_export(destination, write_outputs, cancelled=cancelled)
+
+    @staticmethod
+    def _write_meshes(
+        workspace: Path,
+        segmentation: slicer.vtkSegmentation,
+        to_world: vtkMatrix4x4,
+        mesh_format: str,
+        names: dict[int, str],
+        cancelled: Event,
+    ) -> int:
+        from vtk import (
+            vtkOBJWriter,
+            vtkReverseSense,
+            vtkSTLWriter,
+            vtkStringArray,
+            vtkTransform,
+            vtkTransformPolyDataFilter,
+            vtkXMLPolyDataWriter,
+        )
+
+        from ct3d.core.cancellation import check_cancelled
+        from ct3d.core.coords import lps_ras_affine
+
+        check_cancelled(cancelled)
+        if not segmentation.GetNumberOfSegments():
+            return 0
+        representation = (
+            slicer.vtkSegmentationConverter.GetClosedSurfaceRepresentationName()
+        )
+        if not segmentation.CreateRepresentation(representation):
+            raise ValueError("Не удалось построить 3D-поверхности сегментов.")
+        matrix = vtkMatrix4x4()
+        matrix.DeepCopy(
+            lps_ras_affine(slicer.util.arrayFromVTKMatrix(to_world)).ravel()
+        )
+        transform = vtkTransform()
+        transform.SetMatrix(matrix)
+        convert = vtkTransformPolyDataFilter()
+        convert.SetTransform(transform)
+        reverse = vtkReverseSense()
+        reverse.SetInputConnection(convert.GetOutputPort())
+        reverse.ReverseNormalsOff()
+        output = reverse if matrix.Determinant() < 0 else convert
+        ids = {str(label): label for label in names}
+        by_name = {name: label for label, name in names.items()}
+        count = 0
+        for index in range(segmentation.GetNumberOfSegments()):
+            check_cancelled(cancelled)
+            segment = segmentation.GetNthSegment(index)
+            surface = segment.GetRepresentation(representation)
+            if surface is None or surface.GetNumberOfPolys() == 0:
+                continue
+            convert.SetInputData(surface)
+            output.Update()
+            mesh = output.GetOutput()
+            space = vtkStringArray()
+            space.SetName("SPACE")
+            space.InsertNextValue("LPS")
+            mesh.GetFieldData().AddArray(space)
+            if mesh_format == "STL":
+                writer = vtkSTLWriter()
+                writer.SetFileTypeToBinary()
+                writer.SetHeader("CT3D SPACE=LPS")
+            elif mesh_format == "OBJ":
+                writer = vtkOBJWriter()
+            else:
+                writer = vtkXMLPolyDataWriter()
+            label = ids.get(
+                segmentation.GetNthSegmentID(index), by_name.get(segment.GetName())
+            )
+            suffix = f"-label-{label}" if label is not None else ""
+            path = workspace / f"segment-{index + 1:03d}{suffix}.{mesh_format.lower()}"
+            raw_path = path.with_suffix(".tmp") if mesh_format == "OBJ" else path
+            writer.SetFileName(str(raw_path))
+            writer.SetInputData(mesh)
+            if (
+                not writer.Write()
+                or writer.GetErrorCode()
+                or not raw_path.stat().st_size
+            ):
+                raise OSError("Не удалось записать файл меша.")
+            if raw_path != path:
+                # vtkOBJWriter has no custom header API.
+                with raw_path.open("rb") as source, path.open("wb") as target:
+                    target.write(b"# CT3D SPACE=LPS\n")
+                    copyfileobj(source, target)
+                raw_path.unlink()
+            count += 1
+        return count
 
     @staticmethod
     def add_segmentation(
@@ -356,6 +513,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._reference_volume: slicer.vtkMRMLScalarVolumeNode | None = None
         self._job_cancel = Event()
         self._saving_edits = False
+        self._exporting = False
         self._running_pipeline = False
         self._pipeline_events: SimpleQueue[str | PipelineMessage] = SimpleQueue()
         self._pipeline_source: tuple[Path, bool] | None = None
@@ -390,6 +548,20 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.load_edits_button.clicked.connect(self._choose_edits)
         form.addRow(self.save_edits_button, self.load_edits_button)
         self._update_edits_buttons(None)
+        self.export_format = qt.QComboBox()
+        self.export_format.addItems(list(_EXPORT_FORMATS))
+        form.addRow("Формат экспорта", self.export_format)
+        self.export_button = qt.QPushButton("Экспортировать…")
+        self.export_button.clicked.connect(self._choose_export)
+        self.save_results_button = qt.QPushButton("Сохранить результаты кейса")
+        self.save_results_button.clicked.connect(self._save_results)
+        form.addRow(self.export_button, self.save_results_button)
+        self.export_button.enabled = self.save_results_button.enabled = False
+        self.export_status = qt.QLabel()
+        self.export_status.wordWrap = True
+        self.export_status.setTextFormat(qt.Qt.PlainText)
+        self.export_status.setTextInteractionFlags(qt.Qt.TextSelectableByMouse)
+        form.addRow(self.export_status)
 
         self.pipeline_dicom_button = qt.QPushButton("Выбрать DICOM…")
         self.pipeline_nifti_button = qt.QPushButton("Выбрать NIfTI…")
@@ -512,6 +684,8 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.segments_table.setSegmentationNode(node)
         self.segments_table.setVisible(node is not None)
         self._update_edits_buttons(node)
+        self.export_button.enabled = self._import is None and node is not None
+        self.save_results_button.enabled = self.save_edits_button.enabled
 
     def _update_edits_buttons(
         self, node: slicer.vtkMRMLSegmentationNode | None
@@ -692,7 +866,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             return
         try:
             grid = self.logic.ct_grid(volume)
-            layers = self.logic.snapshot_layers(node)
+            layers = self.logic.snapshot_layers(node.GetSegmentation())
         except (ValueError, RuntimeError):
             slicer.util.errorDisplay(
                 "Не удалось получить правки на сетке выбранной КТ."
@@ -705,6 +879,72 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             grid,
             layers,
             self._job_cancel,
+        )
+        self._show_import_progress()
+
+    def _choose_export(self) -> None:
+        if not self.export_button.enabled:
+            return
+        directory = qt.QFileDialog.getExistingDirectory(self.parent, "Папка экспорта")
+        if directory and self.export_button.enabled:
+            format_name = self.export_format.currentText
+            self._start_export(
+                Path(directory),
+                None if format_name == "NIfTI" else format_name,
+                save_in_case=False,
+            )
+
+    def _save_results(self) -> None:
+        if self._parameters is not None and self.save_results_button.enabled:
+            self._start_export(
+                Path(self._parameters.segmentation.GetAttribute(_AUTO_SOURCE)),
+                "VTP",
+                save_in_case=True,
+            )
+
+    def _start_export(
+        self, destination: Path, mesh_format: str | None, *, save_in_case: bool
+    ) -> None:
+        if self._parameters is None:
+            return
+        node, volume = self._parameters.segmentation, self._parameters.volume
+        to_world = vtkMatrix4x4()
+        transform = node.GetParentTransformNode()
+        if transform is not None and not transform.GetMatrixTransformToWorld(to_world):
+            slicer.util.errorDisplay(
+                "Для экспорта требуется линейное преобразование сегментации."
+            )
+            return
+        determinant = to_world.Determinant()
+        if determinant == 0 or not isfinite(determinant):
+            slicer.util.errorDisplay("Преобразование сегментации вырождено.")
+            return
+        try:
+            grids = None
+            if save_in_case or mesh_format is None:
+                if volume is None or volume.GetImageData() is None:
+                    raise ValueError("Для экспорта маски выберите КТ.")
+                if node.GetTransformNodeID() != volume.GetTransformNodeID():
+                    raise ValueError(
+                        "КТ и сегментация должны иметь общее преобразование."
+                    )
+                grids = self.logic.ct_grid(volume), self.logic.ct_grid(volume, to_world)
+            snapshot = slicer.vtkSegmentation()
+            snapshot.DeepCopy(node.GetSegmentation())
+        except (ValueError, RuntimeError) as exc:
+            slicer.util.errorDisplay(str(exc))
+            return
+        self.export_status.text = "Запись результатов…"
+        self._exporting = True
+        self._import = self._import_executor.submit(
+            self.logic.export_results,
+            destination,
+            snapshot,
+            to_world,
+            grids,
+            mesh_format,
+            self._job_cancel,
+            save_in_case=save_in_case,
         )
         self._show_import_progress()
 
@@ -745,7 +985,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             "Отменить обработку"
             if self._running_pipeline
             else "Отменить сохранение"
-            if self._saving_edits
+            if self._saving_edits or self._exporting
             else "Отменить импорт"
         )
         if not self._running_pipeline:
@@ -795,6 +1035,8 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         reference = self._reference_volume
         self._reference_volume = None
         saving = self._saving_edits
+        exporting = self._exporting
+        self._exporting = False
         self._job_cancel = Event()
         self._saving_edits = self._running_pipeline = False
         loading_edits = self._loading_edits
@@ -807,6 +1049,22 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._update_segmentation_controls()
         if processing:
             self._finish_pipeline(future)
+            return
+        if exporting:
+            try:
+                path = future.result()
+            except CancelledError:
+                self.export_status.text = "Запись отменена."
+            except (ValueError, RuntimeError, OSError, ImportError) as exc:
+                self.export_status.text = "Запись не завершена."
+                message = (
+                    str(exc)
+                    if isinstance(exc, ValueError)
+                    else ("Проверьте доступ на запись и зависимости CT3D.")
+                )
+                slicer.util.errorDisplay(f"Не удалось сохранить результаты. {message}")
+            else:
+                self.export_status.text = f"Результаты сохранены\n{path}"
             return
         if self._import_cancelled and not saving:
             slicer.util.showStatusMessage("Операция отменена.", 5000)

@@ -14,8 +14,14 @@ import slicer
 from pydicom.dataset import FileDataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 from qt import QApplication, Qt, QTimer
-from vtk import vtkMatrix4x4, vtkPolyData
-from vtk.util.numpy_support import numpy_to_vtk
+from vtk import (
+    vtkMatrix4x4,
+    vtkOBJReader,
+    vtkPolyData,
+    vtkSTLReader,
+    vtkXMLPolyDataReader,
+)
+from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
 
 def write_dicom_series(directory: Path, pixels: np.ndarray) -> None:
@@ -209,6 +215,94 @@ def check_import(
         assert view.mrmlSliceNode().GetOrientation() == orientation
         assert view.mrmlSliceCompositeNode().GetBackgroundVolumeID() == volume.GetID()
         assert not view.mrmlSliceCompositeNode().GetLabelVolumeID()
+
+
+def check_exports(widget, case, directory, pixels, node) -> None:
+    directory.mkdir()
+    before = case.read_manifest()
+    translation_lps = np.array([-12.5, 0, 0])
+    ct_matrix = vtkMatrix4x4()
+    widget.volume_selector.currentNode().GetIJKToRASMatrix(ct_matrix)
+    ijk_to_ras = slicer.util.arrayFromVTKMatrix(ct_matrix)
+
+    def check_meshes(folder, extension, reader_type):
+        paths = sorted(folder.glob(f"*.{extension}"))
+        assert len(paths) == 2
+        for label, path in zip((1, 20), paths, strict=True):
+            assert path.stem.endswith(f"-label-{label}")
+            reader = reader_type()
+            reader.SetFileName(str(path))
+            reader.Update()
+            exported = reader.GetOutput()
+            local = vtkPolyData()
+            assert node.GetClosedSurfaceRepresentation(str(label), local)
+            assert exported.GetNumberOfPolys() == local.GetNumberOfPolys() > 0
+            expected = vtk_to_numpy(local.GetPoints().GetData()) * [-1, -1, 1]
+            expected += translation_lps
+            actual = vtk_to_numpy(exported.GetPoints().GetData())
+            np.testing.assert_allclose(actual.min(0), expected.min(0), atol=1e-5)
+            np.testing.assert_allclose(actual.max(0), expected.max(0), atol=1e-5)
+
+    def check_mask(folder):
+        mask = sitk.ReadImage(str(folder / "labels.nii.gz"))
+        np.testing.assert_array_equal(sitk.GetArrayFromImage(mask), pixels)
+        assert mask.GetPixelID() == sitk.sitkInt16
+        for index in ((0, 0, 0), (3, 2, 1), (4, 3, 2)):
+            expected = (ijk_to_ras @ [*index, 1])[:3] * [-1, -1, 1] + translation_lps
+            np.testing.assert_allclose(
+                mask.TransformIndexToPhysicalPoint(index), expected, atol=1e-5
+            )
+        assert (folder / "labels.json").is_file()
+
+    with patch("qt.QFileDialog") as dialog, patch("slicer.util.errorDisplay") as error:
+        dialog.getExistingDirectory.return_value = str(directory)
+        for extension, reader in (
+            ("STL", vtkSTLReader),
+            ("OBJ", vtkOBJReader),
+            ("VTP", vtkXMLPolyDataReader),
+            ("NIfTI", None),
+        ):
+            previous = set(directory.iterdir())
+            widget.export_format.setCurrentIndex(
+                widget.export_format.findText(extension)
+            )
+            widget.export_button.click()
+            wait_for_import(widget)
+            error.assert_not_called()
+            (folder,) = set(directory.iterdir()) - previous
+            if reader is None:
+                check_mask(folder)
+            else:
+                check_meshes(folder, extension.lower(), reader)
+            assert str(folder) in widget.export_status.text
+
+        assert widget.save_results_button.enabled
+        for count in (1, 2):
+            widget.save_results_button.click()
+            wait_for_import(widget)
+            error.assert_not_called()
+            folders = list((case.path / "exports").iterdir())
+            assert len(folders) == count
+            folder = next(p for p in folders if str(p) in widget.export_status.text)
+            check_mask(folder)
+            check_meshes(folder, "vtp", vtkXMLPolyDataReader)
+        segmentation = node.GetSegmentation()
+        overlapping = segmentation.AddEmptySegment("overlapping", "small_bowel")
+        try:
+            slicer.util.updateSegmentBinaryLabelmapFromArray(
+                (pixels == 1).astype(np.uint8),
+                node,
+                overlapping,
+                widget.volume_selector.currentNode(),
+            )
+            widget.save_results_button.click()
+            wait_for_import(widget)
+            error.assert_called_once()
+            assert "перекрытие" in error.call_args.args[0]
+            assert set((case.path / "exports").iterdir()) == set(folders)
+        finally:
+            segmentation.RemoveSegment(overlapping)
+    assert case.read_manifest() == before
 
 
 def check_segmentation(widget, directory: Path, image: sitk.Image) -> None:
@@ -441,6 +535,7 @@ def check_segmentation(widget, directory: Path, image: sitk.Image) -> None:
             slicer.util.arrayFromSegmentBinaryLabelmap(restored_edits, str(label), ct),
             pixels == label,
         )
+    check_exports(widget, case, directory / "Экспорт", pixels, restored_edits)
     assert path.read_bytes() == auto_bytes
 
 
