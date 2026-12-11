@@ -143,12 +143,21 @@ class PostprocessConfig(_ConfigModel):
     smoothing: SmoothingConfig
 
 
+class MeshSmoothingConfig(_ConfigModel):
+    """Uniform Laplacian smoothing settings for mesh vertices."""
+
+    enabled: bool = False
+    iterations: Annotated[int, Field(ge=1)] = 5
+    relaxation: Annotated[float, Field(gt=0, le=0.5)] = 0.3
+
+
 class PipelineConfig(_VersionedConfig):
-    """Segmentation profiles and shared postprocessing parameters."""
+    """Segmentation profiles and shared postprocessing and meshing parameters."""
 
     default_profile: _ProfileName
     profiles: SegmentationProfiles
     postprocess: PostprocessConfig
+    mesh_smoothing: MeshSmoothingConfig = Field(default_factory=MeshSmoothingConfig)
 
 
 class _MappingError(MarkedYAMLError):
@@ -231,5 +240,5 @@ def load_structures_config(
 
 
 def load_pipeline_config(path: str | Path = "configs/pipeline.yaml") -> PipelineConfig:
-    """Load profiles and postprocessing from YAML or raise ConfigError."""
+    """Load pipeline settings from YAML or raise ConfigError."""
     return _load_config(path, PipelineConfig)

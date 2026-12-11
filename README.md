@@ -102,6 +102,15 @@ image = volume.image
 восстанавливает исходную точность. Для прямого открытия в другом ПО доступен
 `00_input/volume.nii.gz` с геометрией в пределах точности формата NIfTI.
 
+## Построение и сглаживание мешей
+
+Для кейса с опубликованной эффективной маской вызовите
+`build_case_meshes(case)` из `ct3d.pipeline`. Включите
+`mesh_smoothing.enabled` в `configs/pipeline.yaml`, чтобы рядом с
+`label_<id>.vtp` сохранялся `label_<id>_smoothed.vtp`. Там же задаются
+`iterations` и `relaxation`.
+[Формат результатов и настройки](docs/architecture.md#92-сглаживание-и-публикация-мешей).
+
 ## Структура репозитория
 
 ```txt

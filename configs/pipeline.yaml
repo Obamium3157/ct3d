@@ -34,3 +34,7 @@ postprocess:
   smoothing:
     enabled: false
     radius_mm: 0.0
+mesh_smoothing:
+  enabled: false
+  iterations: 5
+  relaxation: 0.3

@@ -28,6 +28,17 @@ def test_repository_configs_load() -> None:
     assert pipeline.profiles.debug.fast
     assert pipeline.profiles.cpu.device == "cpu"
     assert pipeline.postprocess.compose.priority == "edits"
+    assert not pipeline.mesh_smoothing.enabled
+
+
+def test_pipeline_config_without_mesh_smoothing_remains_valid(tmp_path: Path) -> None:
+    path = tmp_path / "pipeline.yaml"
+    path.write_text(
+        _PIPELINE.read_text(encoding="utf-8").split("\nmesh_smoothing:")[0],
+        encoding="utf-8",
+    )
+
+    assert not load_pipeline_config(path).mesh_smoothing.enabled
 
 
 def test_postprocessing_can_be_enabled_from_yaml(tmp_path: Path) -> None:
@@ -61,6 +72,8 @@ def test_postprocessing_can_be_enabled_from_yaml(tmp_path: Path) -> None:
         ("radius_mm: 0.0", "radius_mm: -1", r"smoothing\.radius_mm"),
         ("radius_mm: 0.0", "radius_mm: .inf", r"smoothing\.radius_mm"),
         ("max_volume_mm3: null", "max_volume_mm3: '5'", r"fill_holes\.max_volume_mm3"),
+        ("iterations: 5", "iterations: 0", r"mesh_smoothing\.iterations"),
+        ("relaxation: 0.3", "relaxation: 0.6", r"mesh_smoothing\.relaxation"),
     ],
 )
 def test_pipeline_rejects_invalid_fields(
