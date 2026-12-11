@@ -40,7 +40,7 @@ class Volume:
 
     @property
     def grid(self) -> Grid:
-        """Return the image's current grid in LPS mm, with (z, y, x) voxel axes."""
+        """Build a Grid from the current CT image in LPS mm."""
         return Grid.from_image(self.image)
 
 
@@ -66,5 +66,5 @@ class LabelMap:
 
     @property
     def grid(self) -> Grid:
-        """Return the image's current grid in LPS mm, with (z, y, x) voxel axes."""
+        """Build a Grid from the current label image in LPS mm."""
         return Grid.from_image(self.image)

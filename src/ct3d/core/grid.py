@@ -74,6 +74,9 @@ class Grid:
     def from_image(cls, image: sitk.Image) -> "Grid":
         """Read a 3D SimpleITK image's LPS geometry in mm.
 
+        Reorder size and spacing from SimpleITK's (x, y, z) to NumPy's
+        (z, y, x). Preserve the SimpleITK axis order for origin and direction.
+
         Raises ValueError if the image is not 3D or its geometry is invalid.
         """
         getters: _ImageGetters = image
@@ -95,6 +98,9 @@ class Grid:
         self, idx: tuple[float, float, float]
     ) -> tuple[float, float, float]:
         """Map a continuous voxel index (z, y, x) to an LPS point (x, y, z) in mm.
+
+        Scale the index by spacing, arrange the offsets in (x, y, z) order,
+        apply direction, and add origin.
 
         The affine mapping also applies outside the image bounds. Raises
         ValueError if the index does not have three components.
