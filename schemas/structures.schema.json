@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "StructureConfig": {
+      "additionalProperties": false,
+      "description": "One project label and its source model mappings and display settings.",
+      "properties": {
+        "label_id": {
+          "maximum": 32767,
+          "minimum": 1,
+          "title": "Label Id",
+          "type": "integer"
+        },
+        "sources": {
+          "minProperties": 1,
+          "patternProperties": {
+            "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$"
+          },
+          "title": "Sources",
+          "type": "object"
+        },
+        "category": {
+          "pattern": "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$",
+          "title": "Category",
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "target",
+            "forbidden",
+            "avoid",
+            "penetrable",
+            "neutral"
+          ],
+          "title": "Role",
+          "type": "string"
+        },
+        "margin_mm": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Margin Mm"
+        },
+        "avoid_weight": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Avoid Weight"
+        },
+        "traversal_cost": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Traversal Cost"
+        },
+        "color": {
+          "anyOf": [
+            {
+              "items": {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Color"
+        },
+        "opacity": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Opacity"
+        }
+      },
+      "required": [
+        "label_id",
+        "sources",
+        "category",
+        "role"
+      ],
+      "title": "StructureConfig",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "The project ontology. Label ID zero is reserved for background.",
+  "properties": {
+    "schema_version": {
+      "maximum": 1,
+      "minimum": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "default_margin_mm": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Default Margin Mm"
+    },
+    "structures": {
+      "minProperties": 1,
+      "patternProperties": {
+        "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$": {
+          "$ref": "#/$defs/StructureConfig"
+        }
+      },
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$"
+      },
+      "title": "Structures",
+      "type": "object"
+    }
+  },
+  "required": [
+    "schema_version",
+    "structures"
+  ],
+  "title": "StructuresConfig",
+  "type": "object"
+}

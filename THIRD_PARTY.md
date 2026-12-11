@@ -17,3 +17,13 @@
 | --- | --- |
 | `Dataset297_TotalSegmentator_total_3mm_1559subj.zip` | `0baa2c8de2975600eb31801dd5c1825cd2b356f794498659cf3348714c073394` |
 | `Dataset298_TotalSegmentator_total_6mm_1559subj.zip` | `b1832acde46c0f76cc9aba599e49e986c21c94e522ade4d920602b227e9d6c63` |
+
+## Зависимости конфигурации ядра
+
+| Компонент | Назначение | Лицензия и источник |
+| --- | --- | --- |
+| PyYAML | Чтение YAML | [MIT](https://pypi.org/project/PyYAML/) |
+| Pydantic | Валидация моделей и генерация JSON Schema | [MIT](https://pypi.org/project/pydantic/) |
+| types-PyYAML | Аннотации типов для mypy | [Apache-2.0](https://pypi.org/project/types-PyYAML/) |
+
+Версии и хэши зависимостей ядра зафиксированы в [`uv.lock`](uv.lock).
