@@ -14,41 +14,33 @@ Python 3.11 в lock-файле соответствуют этим двум пл
 ## Установка
 
 Запускайте команды из корня репозитория. На Windows используйте Git Bash,
-на Linux — Bash. Для настройки скопируйте `.env.example` в `.env` и при
-необходимости измените значения. Скрипты читают `.env` из корня и по умолчанию
-используют значения из `.env.example`. Относительные пути считаются от корня
-репозитория.
-
-| Переменная | Назначение |
-| --- | --- |
-| `UV_PROJECT_ENVIRONMENT` | Путь к отдельному виртуальному окружению |
-| `TOTALSEG_HOME_DIR` | Путь к локальному кэшу весов и папкам проверочных запусков |
-| `CT3D_CPU_CUDA_VISIBLE_DEVICES` | Значение `CUDA_VISIBLE_DEVICES` для проверки перехода на CPU |
+на Linux — Bash. Общие настройки установки, загрузки весов и проверочного
+запуска находятся в [`scripts/segmentation-env.sh`](../scripts/segmentation-env.sh).
+По умолчанию скрипты используют `.venv-seg` и `.totalseg-cache` в корне
+репозитория. Относительные пути отсчитываются от корня репозитория.
 
 Выберите `cuda` для NVIDIA с драйвером, совместимым с CUDA 12.8, или `cpu` для
 сборки без CUDA. Для смены сборки повторите команду с нужным аргументом.
 
 ```bash
-bash Scripts/install-segmentation.bash cuda  # Windows, Git Bash
-bash Scripts/install-segmentation.sh cuda    # Linux
+bash scripts/install-segmentation.sh cuda
 ```
 
 ## Подготовка весов
 
-Скрипт отключает отправку статистики использования и загружает веса в кэш из
-`.env`. Для проверочного запуска `--fast` используется `Dataset297` (3 мм).
+Скрипт отключает отправку статистики использования и загружает веса в
+локальный кэш. Для проверочного запуска `--fast` используется `Dataset297` (3 мм).
 Команда `total_fast` также загружает `Dataset298` (6 мм) для предварительной
 обрезки. Для обычного профиля передайте `total`. В закреплённой версии оба
 набора берутся из релиза `v2.0.0-weights`.
 
 ```bash
-bash Scripts/download-segmentation-weights.sh total_fast
+bash scripts/download-segmentation-weights.sh total_fast
 ```
 
 После загрузки библиотек и весов сегментацию можно запускать офлайн.
 Панель CT3D Planner по умолчанию использует `.venv-seg` и `.totalseg-cache`
-из корня репозитория. При других путях задайте `UV_PROJECT_ENVIRONMENT` и
-`TOTALSEG_HOME_DIR` в окружении, из которого запускается Slicer.
+из корня репозитория.
 
 ## Проверочный запуск
 
@@ -57,11 +49,11 @@ TotalSegmentator. SHA-256 файла `e50c00b2914e2cac0aaee8e7f3b5f57d44d9f21bfd
 Передайте путь к скачанному объёму. Входной файл храните вне Git.
 
 ```bash
-bash Scripts/check-segmentation.sh /path/to/example_ct_sm.nii.gz
+bash scripts/check-segmentation.sh /path/to/example_ct_sm.nii.gz
 ```
 
 Если PyTorch видит CUDA, скрипт сначала проверяет GPU. Затем он скрывает GPU
-для одного процесса, применив `CT3D_CPU_CUDA_VISIBLE_DEVICES` из `.env`, и
+для одного процесса, применив настройку из `scripts/segmentation-env.sh`, и
 проверяет переход на CPU. Для каждой маски скрипт проверяет непустые метки,
 совпадение геометрии с входом и поле `device` в отчёте. Результаты сохраняются в
 новой папке `smoke.*` внутри `TOTALSEG_HOME_DIR`.

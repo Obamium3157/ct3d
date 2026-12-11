@@ -13,6 +13,8 @@ TotalSegmentator использует PyTorch и отдельные сборки
 
 - Проект `segmentation/` с собственным `uv.lock` устанавливается в `.venv-seg`.
   Сборку PyTorch и TorchVision задаёт `--extra cpu` или `--extra cuda`.
+  Настройки команд установки, загрузки весов и проверки CPU общие и хранятся
+  в `scripts/segmentation-env.sh`.
 - Сегментация читает входной NIfTI и сохраняет результат через штатный CLI
   TotalSegmentator. Веса загружаются отдельной командой в локальный кэш.
 - При недоступной CUDA TotalSegmentator предупреждает о снижении скорости

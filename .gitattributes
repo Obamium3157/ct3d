@@ -1,2 +1,1 @@
-Scripts/*.bash text eol=lf
-Scripts/*.sh text eol=lf
+scripts/*.sh text eol=lf

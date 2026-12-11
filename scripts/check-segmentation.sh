@@ -9,7 +9,7 @@ fi
 source "$(dirname -- "${BASH_SOURCE[0]}")/segmentation-env.sh"
 
 if [[ ! -d "$TOTALSEG_HOME_DIR/nnunet/results/Dataset297_TotalSegmentator_total_3mm_1559subj" ]]; then
-    printf 'Fast model weights missing. Run Scripts/download-segmentation-weights.sh first.\n' >&2
+    printf 'Fast model weights missing. Run scripts/download-segmentation-weights.sh first.\n' >&2
     exit 1
 fi
 
@@ -28,7 +28,7 @@ if [[ "$cuda_available" == True ]]; then
     devices+=(gpu)
 fi
 
-CUDA_VISIBLE_DEVICES="${CT3D_CPU_CUDA_VISIBLE_DEVICES:?Set CT3D_CPU_CUDA_VISIBLE_DEVICES in .env}" \
+CUDA_VISIBLE_DEVICES="$CT3D_CPU_CUDA_VISIBLE_DEVICES" \
     "$totalseg" -i "$input" -o "$output/mask-cpu.nii.gz" --fast --ml --device gpu --report "$output/cpu.json"
 
 "$python" - "$input" "$output" "${devices[@]}" <<'PY'
