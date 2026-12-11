@@ -528,6 +528,10 @@ Slicer (свой Python) ──import──► ct3d ( ядро: без torch)
 
 Ручные правки: Segment Editor → экспорт слоя правок в `02_edits/` → `postprocess.compose`.
 
+Лаунчер Windows `CT3D.exe` (D-06, D-41) передаёт установленному Slicer путь
+к `apps/slicer_module` на время запуска и выбирает `CT3DPlanner` после
+загрузки модулей. Ядро устанавливается в Python Slicer по D-47.
+
 Модуль `CT3DPlanner` читает профиль через
 `ct3d.core.config.load_pipeline_config`. Для просмотра он читает каталог с
 одной серией DICOM через `load_dicom_series` или подготовленный скалярный

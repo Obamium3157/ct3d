@@ -104,6 +104,15 @@ image = volume.image
 
 ## CT3D Planner в 3D Slicer
 
+На Windows запустите `CT3D.exe` из корня репозитория. Он найдёт 3D Slicer
+в стандартных каталогах установки или предложит выбрать `Slicer.exe`.
+Лаунчер подключит `apps/slicer_module` и сразу откроет **CT3D Planner**.
+Один раз установите ядро в Python Slicer, как описано в шаге 1 ниже.
+Если `CT3D.exe` ещё не собран, из корня репозитория выполните
+`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-slicer-launcher.ps1`.
+
+Для ручного подключения и работы с модулем:
+
 1. Установите ядро и его зависимости из корня репозитория командой
    `PythonSlicer -m pip install -e .`. На Windows используйте
    `bin/PythonSlicer.exe` из каталога установки Slicer.
