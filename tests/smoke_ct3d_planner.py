@@ -98,6 +98,79 @@ def check_import(
         assert not view.mrmlSliceCompositeNode().GetLabelVolumeID()
 
 
+def check_segmentation(widget, directory: Path, image: sitk.Image) -> None:
+    ct = widget.volume_selector.currentNode()
+    pixels = np.zeros_like(sitk.GetArrayViewFromImage(image))
+    pixels[1, 1:3, 1:3] = 1
+    pixels[1, 1:3, 3:5] = 20
+    mask = sitk.GetImageFromArray(pixels)
+    mask.CopyInformation(image)
+    # SimpleITK's ROI size and offset are (x, y, z).
+    cropped = sitk.RegionOfInterest(mask, (4, 2, 1), (1, 1, 1))
+    path = directory / "auto_labels.nii.gz"
+    sitk.WriteImage(cropped, str(path))
+    with patch("qt.QFileDialog") as dialog, patch("slicer.util.errorDisplay") as error:
+        dialog.getOpenFileName.return_value = str(path)
+        assert widget.segmentation_button.enabled
+        widget.segmentation_button.click()
+        dialog.getOpenFileName.assert_called_once()
+        wait_for_import(widget)
+        error.assert_not_called()
+
+    node = widget.logic.getParameterNode().segmentation
+    assert node is not None
+    assert node.GetDisplayNode().GetVisibility()
+    assert node.GetNodeReference(node.GetReferenceImageGeometryReferenceRole()) == ct
+    segmentation = node.GetSegmentation()
+    assert segmentation.GetNumberOfSegments() == 2
+    ct_matrix = vtkMatrix4x4()
+    ct.GetIJKToRASMatrix(ct_matrix)
+    for label, name in ((1, "aorta"), (20, "small_bowel")):
+        segment = segmentation.GetSegment(str(label))
+        assert segment.GetName() == name
+        assert segment.GetLabelValue() == label
+        shared = segment.GetRepresentation(segmentation.GetSourceRepresentationName())
+        matrix = vtkMatrix4x4()
+        shared.GetImageToWorldMatrix(matrix)
+        assert shared.GetExtent() == ct.GetImageData().GetExtent()
+        np.testing.assert_allclose(
+            slicer.util.arrayFromVTKMatrix(matrix),
+            slicer.util.arrayFromVTKMatrix(ct_matrix),
+            atol=1e-8,
+        )
+        np.testing.assert_array_equal(
+            slicer.util.arrayFromSegmentBinaryLabelmap(node, str(label), ct),
+            pixels == label,
+        )
+
+    cropped += 99
+    sitk.WriteImage(cropped, str(path))
+    with patch("qt.QFileDialog") as dialog, patch("slicer.util.errorDisplay") as error:
+        dialog.getOpenFileName.return_value = str(path)
+        widget.segmentation_button.click()
+        wait_for_import(widget)
+        error.assert_called_once()
+    assert widget.logic.getParameterNode().segmentation == node
+    assert node.GetDisplayNode().GetVisibility()
+
+    scene_path = str(directory / "segmentation-scene.mrb")
+    assert slicer.util.saveScene(scene_path)
+    slicer.mrmlScene.Clear(0)
+    assert slicer.util.loadScene(scene_path)
+    restored = widget.logic.getParameterNode().segmentation
+    assert restored is not None
+    ct = widget.volume_selector.currentNode()
+    assert (
+        restored.GetNodeReference(restored.GetReferenceImageGeometryReferenceRole())
+        == ct
+    )
+    for label in (1, 20):
+        np.testing.assert_array_equal(
+            slicer.util.arrayFromSegmentBinaryLabelmap(restored, str(label), ct),
+            pixels == label,
+        )
+
+
 def run() -> None:
     """Check core imports, module activation, slice layers and MRML persistence."""
     from ct3d.core.config import load_pipeline_config
@@ -177,6 +250,7 @@ def run() -> None:
             [[-0.3, -1, 0, -13], [-0.4, 0.75, 0, -20], [0, 0, 2.5, -40], [0, 0, 0, 1]],
             dicom=False,
         )
+        check_segmentation(widget, directory, image)
 
         previous = widget.volume_selector.currentNode()
         with patch("slicer.util.errorDisplay") as error_display:

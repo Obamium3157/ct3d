@@ -15,9 +15,11 @@ from slicer.ScriptedLoadableModule import (
 from slicer.util import VTKObservationMixin
 
 if TYPE_CHECKING:
-    from ct3d.core.models import Volume
+    from ct3d.core.grid import Grid
+    from ct3d.core.models import LabelMap, Volume
 
 _PIPELINE_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "pipeline.yaml"
+_STRUCTURES_CONFIG = _PIPELINE_CONFIG.with_name("structures.yaml")
 _DISCLAIMER = "Исследовательский и учебный инструмент. Не медицинское изделие."
 
 
@@ -39,6 +41,7 @@ class CT3DPlannerParameters:
 
     volume: slicer.vtkMRMLScalarVolumeNode
     labels: slicer.vtkMRMLLabelMapVolumeNode
+    segmentation: slicer.vtkMRMLSegmentationNode
 
 
 class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
@@ -80,6 +83,78 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
             sitk.GetArrayViewFromImage(volume.image), ijk_to_ras, name="КТ"
         )
 
+    @staticmethod
+    def ct_grid(volume: slicer.vtkMRMLScalarVolumeNode) -> "Grid":
+        """Snapshot the CT voxel grid in local LPS mm on the scene thread."""
+        import numpy as np
+        from vtk import vtkMatrix4x4
+
+        from ct3d.core.coords import lps_ras_affine
+        from ct3d.core.grid import Grid
+
+        ijk_to_ras = vtkMatrix4x4()
+        volume.GetIJKToRASMatrix(ijk_to_ras)
+        affine = lps_ras_affine(slicer.util.arrayFromVTKMatrix(ijk_to_ras))
+        axes = affine[:3, :3]
+        spacing = np.linalg.norm(axes, axis=0)
+        if not np.all(np.isfinite(spacing) & (spacing > 0)):
+            raise ValueError("У выбранной КТ некорректная геометрия.")
+        # MRML dimensions and affine columns are (x, y, z).
+        x, y, z = volume.GetImageData().GetDimensions()
+        sx, sy, sz = map(float, spacing)
+        ox, oy, oz = map(float, affine[:3, 3])
+        return Grid((z, y, x), (sz, sy, sx), (ox, oy, oz), axes / spacing)
+
+    @staticmethod
+    def read_segmentation(path: str, grid: "Grid") -> "LabelMap":
+        """Load and align project labels without accessing the MRML scene."""
+        from ct3d.core.config import ConfigError, load_structures_config
+        from ct3d.io.nifti_loader import load_nifti_labels
+
+        try:
+            structures = load_structures_config(_STRUCTURES_CONFIG)
+        except ConfigError:
+            raise ValueError("Проверьте справочник configs/structures.yaml.") from None
+        return load_nifti_labels(path, structures, reference_grid=grid)
+
+    @staticmethod
+    def add_segmentation(
+        labels: "LabelMap", volume: slicer.vtkMRMLScalarVolumeNode
+    ) -> slicer.vtkMRMLSegmentationNode:
+        """Publish an aligned label map as editable segments in the CT geometry."""
+        import SimpleITK as sitk
+        from vtk import vtkMatrix4x4
+        from vtk.util.numpy_support import numpy_to_vtk
+
+        ijk_to_ras = vtkMatrix4x4()
+        volume.GetIJKToRASMatrix(ijk_to_ras)
+        shared = slicer.vtkOrientedImageData()
+        # VTK dimensions are (x, y, z). Flatten the (z, y, x) view with x fastest.
+        shared.SetDimensions(*labels.grid.size[::-1])
+        shared.SetGeometryFromImageToWorldMatrix(ijk_to_ras)
+        pixels = sitk.GetArrayViewFromImage(labels.image)
+        shared.GetPointData().SetScalars(numpy_to_vtk(pixels.ravel(), deep=True))
+
+        scene = slicer.mrmlScene
+        node = scene.CreateNodeByClass("vtkMRMLSegmentationNode")
+        node.SetName(scene.GenerateUniqueName("Сегментация КТ"))
+        segmentation = node.GetSegmentation()
+        representation = (
+            slicer.vtkSegmentationConverter.GetBinaryLabelmapRepresentationName()
+        )
+        for label_id, name in labels.names.items():
+            segment = slicer.vtkSegment()
+            segment.SetName(name)
+            segment.SetLabelValue(label_id)
+            segment.AddRepresentation(representation, shared)
+            if not segmentation.AddSegment(segment, str(label_id)):
+                raise RuntimeError("Не удалось создать сегменты в 3D Slicer.")
+        scene.AddNode(node)
+        node.SetAndObserveTransformNodeID(volume.GetTransformNodeID())
+        node.SetReferenceImageGeometryParameterFromVolumeNode(volume)
+        node.CreateDefaultDisplayNodes()
+        return node
+
 
 class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     """Bind the CT3D panel to the current MRML scene."""
@@ -90,7 +165,8 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         VTKObservationMixin.__init__(self)
         self._parameters: CT3DPlannerParameters | None = None
         self._gui_tag: int | None = None
-        self._ct_import: Future[Volume] | None = None
+        self._import: Future[Volume] | Future[LabelMap] | None = None
+        self._reference_volume: slicer.vtkMRMLScalarVolumeNode | None = None
         self._import_cancelled = False
         super().__init__(parent)
 
@@ -110,12 +186,15 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.dicom_button.clicked.connect(self._choose_dicom)
         self.nifti_button = qt.QPushButton("Открыть NIfTI…")
         self.nifti_button.clicked.connect(self._choose_nifti)
+        self.segmentation_button = qt.QPushButton("Загрузить сегментацию…")
+        self.segmentation_button.clicked.connect(self._choose_segmentation)
         form.addRow(self.dicom_button)
         form.addRow(self.nifti_button)
+        form.addRow(self.segmentation_button)
 
         self.import_progress = qt.QProgressBar()
         self.import_progress.setRange(0, 0)
-        self.import_progress.setAccessibleName("Чтение КТ")
+        self.import_progress.setAccessibleName("Импорт")
         self.import_progress.hide()
         self.cancel_import_button = qt.QPushButton("Отменить импорт")
         self.cancel_import_button.clicked.connect(self._cancel_import)
@@ -170,7 +249,8 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         """Release parameter bindings, import resources and scene observers."""
         self._import_timer.stop()
         self._import_executor.shutdown(wait=False, cancel_futures=True)
-        self._ct_import = None
+        self._import = None
+        self._reference_volume = None
         self.exit()
         self.removeObservers()
 
@@ -199,9 +279,12 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         return f"Профиль CT3D по умолчанию: {config.default_profile}"
 
     def _update_button(self, _node: slicer.vtkMRMLNode | None = None) -> None:
-        self.show_button.enabled = (
-            self._parameters is not None
-            and self.volume_selector.currentNode() is not None
+        volume = self.volume_selector.currentNode()
+        self.show_button.enabled = self._parameters is not None and volume is not None
+        self.segmentation_button.enabled = (
+            self.show_button.enabled
+            and volume.GetImageData() is not None
+            and self._import is None
         )
 
     def _choose_dicom(self) -> None:
@@ -217,42 +300,88 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self._start_import(path, dicom=False)
 
     def _start_import(self, path: str, *, dicom: bool) -> None:
-        if self._ct_import is not None:
+        if self._import is not None:
             return
-        self._import_cancelled = False
-        self._ct_import = self._import_executor.submit(
+        self._import = self._import_executor.submit(
             self.logic.read_ct, path, dicom=dicom
         )
-        self.dicom_button.enabled = self.nifti_button.enabled = False
-        self.import_progress.show()
-        self.cancel_import_button.show()
-        self._import_timer.start()
+        self._show_import_progress()
 
-    def _cancel_import(self) -> None:
-        if self._ct_import is not None:
-            self._import_cancelled = True
-            self._ct_import.cancel()
-            self.cancel_import_button.hide()
-
-    def _finish_import(self) -> None:
-        future = self._ct_import
-        if future is None or not future.done():
-            return
-        self._import_timer.stop()
-        self._ct_import = None
-        self.import_progress.hide()
-        self.cancel_import_button.hide()
-        self.dicom_button.enabled = self.nifti_button.enabled = True
-        if self._import_cancelled:
+    def _choose_segmentation(self) -> None:
+        path = qt.QFileDialog.getOpenFileName(
+            self.parent, "Мультилейбловая маска", "", "NIfTI (*.nii *.nii.gz)"
+        )
+        volume = self.volume_selector.currentNode()
+        if not path or not self.segmentation_button.enabled or volume is None:
             return
         try:
-            volume = self.logic.add_ct_volume(future.result())
+            grid = self.logic.ct_grid(volume)
         except ImportError:
             slicer.util.errorDisplay(
                 "Установите ct3d и его зависимости в Python 3D Slicer."
             )
             return
-        except (ValueError, RuntimeError, OSError):
+        except ValueError:
+            slicer.util.errorDisplay("У выбранной КТ некорректная геометрия.")
+            return
+        self._reference_volume = volume
+        self._import = self._import_executor.submit(
+            self.logic.read_segmentation, path, grid
+        )
+        self._show_import_progress()
+
+    def _show_import_progress(self) -> None:
+        self._import_cancelled = False
+        self.dicom_button.enabled = self.nifti_button.enabled = False
+        self._update_button()
+        self.import_progress.show()
+        self.cancel_import_button.show()
+        self._import_timer.start()
+
+    def _cancel_import(self) -> None:
+        if self._import is not None:
+            self._import_cancelled = True
+            self._import.cancel()
+            self.cancel_import_button.hide()
+
+    def _finish_import(self) -> None:
+        future = self._import
+        if future is None or not future.done():
+            return
+        self._import_timer.stop()
+        self._import = None
+        reference = self._reference_volume
+        self._reference_volume = None
+        self.import_progress.hide()
+        self.cancel_import_button.hide()
+        self.dicom_button.enabled = self.nifti_button.enabled = True
+        self._update_button()
+        if self._import_cancelled:
+            return
+        try:
+            from ct3d.core.models import LabelMap
+
+            result = future.result()
+            if isinstance(result, LabelMap):
+                self._finish_segmentation(result, reference)
+                return
+            volume = self.logic.add_ct_volume(result)
+        except ImportError:
+            slicer.util.errorDisplay(
+                "Установите ct3d и его зависимости в Python 3D Slicer."
+            )
+            return
+        except (ValueError, RuntimeError, OSError) as exc:
+            if reference is not None:
+                from ct3d.io.nifti_loader import NiftiReadError
+
+                message = (
+                    str(exc)
+                    if isinstance(exc, NiftiReadError)
+                    else "Проверьте маску и справочник configs/structures.yaml."
+                )
+                slicer.util.errorDisplay(f"Не удалось загрузить сегментацию. {message}")
+                return
             slicer.util.errorDisplay(
                 "Не удалось открыть КТ. Выберите папку с одной серией "
                 "однокадровых КТ-срезов или подготовленный 3D NIfTI (int16 HU)."
@@ -260,6 +389,8 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             return
 
         parameters = self._parameters or self.logic.getParameterNode()
+        self._hide_segmentation(parameters.segmentation)
+        parameters.segmentation = None
         parameters.volume = volume
         parameters.labels = None
         layout = slicer.app.layoutManager()
@@ -274,12 +405,46 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             background=volume, foreground=None, label=None, fit=True
         )
 
+    def _finish_segmentation(
+        self, labels: "LabelMap", reference: slicer.vtkMRMLScalarVolumeNode | None
+    ) -> None:
+        parameters = self._parameters or self.logic.getParameterNode()
+        if (
+            reference is None
+            or reference.GetScene() != slicer.mrmlScene
+            or reference != parameters.volume
+            or reference.GetImageData() is None
+            or labels.grid != self.logic.ct_grid(reference)
+        ):
+            slicer.util.errorDisplay("Выбранная КТ изменилась. Повторите импорт маски.")
+            return
+        node = self.logic.add_segmentation(labels, reference)
+        self._hide_segmentation(parameters.segmentation)
+        parameters.segmentation = node
+        parameters.labels = None
+        slicer.util.setSliceViewerLayers(
+            background=reference, foreground=None, label=None, fit=True
+        )
+
+    @staticmethod
+    def _hide_segmentation(node: slicer.vtkMRMLSegmentationNode | None) -> None:
+        if node is not None and node.GetDisplayNode() is not None:
+            node.GetDisplayNode().SetVisibility(False)
+
     def _show_on_slices(self) -> None:
         volume = self.volume_selector.currentNode()
         if volume is not None:
-            slicer.util.setSliceViewerLayers(
-                background=volume, label=self.label_selector.currentNode(), fit=True
-            )
+            labels = self.label_selector.currentNode()
+            parameters = self._parameters or self.logic.getParameterNode()
+            node = parameters.segmentation
+            if node is not None and node.GetDisplayNode() is not None:
+                reference = node.GetNodeReference(
+                    node.GetReferenceImageGeometryReferenceRole()
+                )
+                node.GetDisplayNode().SetVisibility(
+                    labels is None and volume == reference
+                )
+            slicer.util.setSliceViewerLayers(background=volume, label=labels, fit=True)
 
     def _on_scene_update_start(self, _scene: slicer.vtkMRMLScene, _event: str) -> None:
         # A scene import or close can temporarily leave references unresolved.
