@@ -104,7 +104,8 @@ Trajectory (JSON) ──► viz + отчёт (зазоры, длина, пред
 | D-14 Ресэмплинг | Один раз на входе: линейный или B-spline для КТ, nearest для масок. Результат кэшируется, оригинал не меняется |
 | D-15 ROI | Обрезка по bounding box с сохранением физического origin. Смещение хранится в манифесте, чтобы результаты возвращались в исходные координаты |
 
-Ключевые типы (`core/models.py`):
+Ключевые типы (`ct3d.core.models`). Реализация `Grid` находится в
+`ct3d.core.grid`.
 
 ```python
 @dataclass(frozen=True)
@@ -112,14 +113,24 @@ class Grid:
     size: tuple[int, int, int]          # (z, y, x)
     spacing: tuple[float, float, float] # мм, (z, y, x)
     origin: tuple[float, float, float]  # LPS, мм
-    direction: np.ndarray               # 3x3
+    direction: np.ndarray              # 3×3, столбцы — оси изображения x, y, z в LPS
 
     def index_to_physical(self, idx): ...
     def physical_to_index(self, pt): ...
 
+@dataclass(frozen=True)
+class VolumeMetadata:
+    case_id: str | None = None         # псевдоним кейса
+    contrast_phase: str | None = None  # фаза контраста, если известна
+
+@dataclass
+class Volume:
+    image: sitk.Image                   # скалярный 3D int16, значения в HU
+    metadata: VolumeMetadata
+
 @dataclass
 class LabelMap:
-    image: sitk.Image                   # мультилейбл, int16
+    image: sitk.Image                   # скалярный 3D мультилейбл, int16 или uint8
     names: dict[int, str]               # свой ID -> имя структуры
 
 @dataclass
@@ -131,6 +142,17 @@ class Trajectory:
     length_mm: float
     warnings: list[str]
 ```
+
+`Volume.grid` и `LabelMap.grid` возвращают геометрию текущего изображения
+через `Grid.from_image`. При чтении SimpleITK размер и шаг переходят из
+`(x, y, z)` в `(z, y, x)`. Origin задаёт центр вокселя `(0, 0, 0)` в
+LPS, а direction сохраняет порядок осей SimpleITK.
+
+`Grid.index_to_physical` принимает непрерывный индекс в порядке `(z, y, x)`
+и возвращает точку `(x, y, z)` в LPS (мм). Прямое преобразование масштабирует
+индекс по spacing, переводит компоненты в `(x, y, z)`, применяет direction
+и прибавляет origin. `Grid.physical_to_index` выполняет обратное преобразование
+и возвращает дробный индекс без округления или ограничения границами объёма.
 
 ## 5. Директория кейса и кэширование
 

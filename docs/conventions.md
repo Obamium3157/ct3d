@@ -10,7 +10,8 @@
 | Направления осей | +X к левой стороне пациента, +Y к задней, +Z к голове |
 | Порядок осей numpy | `(z, y, x)` |
 | Порядок spacing, size | `(z, y, x)` |
-| SimpleITK `GetSize()`, `GetSpacing()`, `GetOrigin()` | `(x, y, z)`. При переходе к numpy порядок меняется |
+| SimpleITK `GetSize()`, `GetSpacing()` | `(x, y, z)`. В `Grid` порядок меняется на `(z, y, x)` |
+| SimpleITK `GetOrigin()` | Физические координаты LPS `(x, y, z)` в мм, тот же порядок в `Grid` |
 | RAS | Только в `apps/slicer_module/`, конвертация через `ct3d.core.coords` |
 
 Правила:
