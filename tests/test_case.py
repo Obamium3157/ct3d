@@ -23,6 +23,7 @@ def test_case_is_initialized_and_reopened(
     assert case.path.name.startswith("case_")
     assert {path.name for path in case.path.iterdir() if path.is_dir()} == {
         "00_input",
+        "00_preparation",
         "01_segmentation",
         "02_edits",
         "03_effective",
@@ -33,7 +34,7 @@ def test_case_is_initialized_and_reopened(
     }
     manifest = json.loads((case.path / "manifest.json").read_bytes())
     assert manifest == {
-        "schema_version": 1,
+        "schema_version": 2,
         "case_id": case.path.name,
         "stages": {},
     }
@@ -192,11 +193,44 @@ def test_overlapping_publications(tmp_path: Path, versions: tuple[str, str]) -> 
 def test_unsupported_manifest_is_preserved(tmp_path: Path) -> None:
     case = CaseDirectory("sample", root=tmp_path)
     manifest_path = case.path / "manifest.json"
-    contents = b'{"schema_version": 2, "case_id": "sample", "stages": {}}'
+    contents = b'{"schema_version": 3, "case_id": "sample", "stages": {}}'
     manifest_path.write_bytes(contents)
     with pytest.raises(ManifestError):
         CaseDirectory("sample", root=tmp_path)
     assert manifest_path.read_bytes() == contents
+
+
+def test_v1_case_keeps_input_history_and_cache_on_migration(tmp_path: Path) -> None:
+    case = CaseDirectory("sample", root=tmp_path)
+    original = case.run_stage(
+        "00_input", _write_volume, version="1", inputs={}, parameters={}
+    )
+    manifest_path = case.path / "manifest.json"
+    v1 = json.loads(manifest_path.read_bytes())
+    v1["schema_version"] = 1
+    manifest_path.write_text(json.dumps(v1), encoding="utf-8")
+    (case.path / "00_preparation").rmdir()
+
+    reopened = CaseDirectory("sample", root=tmp_path)
+    assert reopened.read_manifest().schema_version == 2
+    assert (
+        reopened.run_stage(
+            "00_input", _write_volume, version="1", inputs={}, parameters={}
+        )
+        == original
+    )
+    assert json.loads(manifest_path.read_bytes()) == v1
+    prepared = reopened.run_stage(
+        "00_preparation",
+        _write_volume,
+        version="1",
+        inputs={"volume": original / "volume.nii.gz"},
+        parameters={},
+    )
+    updated = json.loads(manifest_path.read_bytes())
+    assert updated["schema_version"] == 2
+    assert updated["stages"]["00_input"] == v1["stages"]["00_input"]
+    assert updated["stages"]["00_preparation"]["current"] == prepared.name
 
 
 def test_manifest_schema_matches_model() -> None:
