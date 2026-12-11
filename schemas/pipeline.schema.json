@@ -1,0 +1,231 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "ComposeConfig": {
+      "additionalProperties": false,
+      "description": "Precedence where manual edits and automatic labels overlap.",
+      "properties": {
+        "priority": {
+          "enum": [
+            "edits",
+            "auto"
+          ],
+          "title": "Priority",
+          "type": "string"
+        }
+      },
+      "required": [
+        "priority"
+      ],
+      "title": "ComposeConfig",
+      "type": "object"
+    },
+    "ConnectedComponentsConfig": {
+      "additionalProperties": false,
+      "description": "Component filtering by adjacency, rank, and minimum volume in mm\u00b3.",
+      "properties": {
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "connectivity": {
+          "enum": [
+            6,
+            18,
+            26
+          ],
+          "title": "Connectivity",
+          "type": "integer"
+        },
+        "keep_largest": {
+          "title": "Keep Largest",
+          "type": "boolean"
+        },
+        "min_volume_mm3": {
+          "minimum": 0,
+          "title": "Min Volume Mm3",
+          "type": "number"
+        }
+      },
+      "required": [
+        "enabled",
+        "connectivity",
+        "keep_largest",
+        "min_volume_mm3"
+      ],
+      "title": "ConnectedComponentsConfig",
+      "type": "object"
+    },
+    "FillHolesConfig": {
+      "additionalProperties": false,
+      "description": "Hole filling with an optional maximum hole volume in mm\u00b3.",
+      "properties": {
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "max_volume_mm3": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Max Volume Mm3"
+        }
+      },
+      "required": [
+        "enabled",
+        "max_volume_mm3"
+      ],
+      "title": "FillHolesConfig",
+      "type": "object"
+    },
+    "PostprocessConfig": {
+      "additionalProperties": false,
+      "description": "Settings for composition, component filtering, hole filling, smoothing.",
+      "properties": {
+        "compose": {
+          "$ref": "#/$defs/ComposeConfig"
+        },
+        "connected_components": {
+          "$ref": "#/$defs/ConnectedComponentsConfig"
+        },
+        "fill_holes": {
+          "$ref": "#/$defs/FillHolesConfig"
+        },
+        "smoothing": {
+          "$ref": "#/$defs/SmoothingConfig"
+        }
+      },
+      "required": [
+        "compose",
+        "connected_components",
+        "fill_holes",
+        "smoothing"
+      ],
+      "title": "PostprocessConfig",
+      "type": "object"
+    },
+    "SegmentationProfile": {
+      "additionalProperties": false,
+      "description": "Settings for segmentation and the isotropic working grid in mm.",
+      "properties": {
+        "fast": {
+          "title": "Fast",
+          "type": "boolean"
+        },
+        "spacing_mm": {
+          "exclusiveMinimum": 0,
+          "title": "Spacing Mm",
+          "type": "number"
+        },
+        "device": {
+          "enum": [
+            "auto",
+            "cpu",
+            "gpu"
+          ],
+          "title": "Device",
+          "type": "string"
+        },
+        "force_split": {
+          "title": "Force Split",
+          "type": "boolean"
+        },
+        "roi_subset": {
+          "title": "Roi Subset",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "fast",
+        "spacing_mm",
+        "device",
+        "force_split",
+        "roi_subset"
+      ],
+      "title": "SegmentationProfile",
+      "type": "object"
+    },
+    "SegmentationProfiles": {
+      "additionalProperties": false,
+      "description": "The three supported segmentation profiles.",
+      "properties": {
+        "debug": {
+          "$ref": "#/$defs/SegmentationProfile"
+        },
+        "standard": {
+          "$ref": "#/$defs/SegmentationProfile"
+        },
+        "cpu": {
+          "$ref": "#/$defs/SegmentationProfile"
+        }
+      },
+      "required": [
+        "debug",
+        "standard",
+        "cpu"
+      ],
+      "title": "SegmentationProfiles",
+      "type": "object"
+    },
+    "SmoothingConfig": {
+      "additionalProperties": false,
+      "description": "Mask smoothing with a radius in mm.",
+      "properties": {
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "radius_mm": {
+          "minimum": 0,
+          "title": "Radius Mm",
+          "type": "number"
+        }
+      },
+      "required": [
+        "enabled",
+        "radius_mm"
+      ],
+      "title": "SmoothingConfig",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Segmentation profiles and shared postprocessing parameters.",
+  "properties": {
+    "schema_version": {
+      "maximum": 1,
+      "minimum": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "default_profile": {
+      "enum": [
+        "debug",
+        "standard",
+        "cpu"
+      ],
+      "title": "Default Profile",
+      "type": "string"
+    },
+    "profiles": {
+      "$ref": "#/$defs/SegmentationProfiles"
+    },
+    "postprocess": {
+      "$ref": "#/$defs/PostprocessConfig"
+    }
+  },
+  "required": [
+    "schema_version",
+    "default_profile",
+    "profiles",
+    "postprocess"
+  ],
+  "title": "PipelineConfig",
+  "type": "object"
+}

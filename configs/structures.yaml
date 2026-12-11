@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=../schemas/structures.schema.json
+schema_version: 1
+default_margin_mm: null
+structures:
+  aorta:
+    label_id: 1
+    sources:
+      totalseg: aorta
+    category: vessel
+    role: forbidden
+    color: [0.85, 0.1, 0.1]
+    opacity: 0.9
+  small_bowel:
+    label_id: 20
+    sources:
+      totalseg: small_bowel
+    category: organ
+    role: avoid
+    avoid_weight: 5.0
