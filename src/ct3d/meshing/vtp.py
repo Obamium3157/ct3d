@@ -8,8 +8,9 @@ from ct3d.meshing.surface import SurfaceMesh
 
 
 def write_vtp(mesh: SurfaceMesh, path: Path) -> None:
-    """Write vertices in LPS (x, y, z) mm and triangles to a new VTP file.
+    """Write a standalone VTP with triangles and vertices in LPS (x, y, z) mm.
 
+    The SPACE field lets readers such as 3D Slicer identify the coordinate system.
     Raises FileExistsError if the destination already exists. Other I/O errors
     propagate.
     """
@@ -20,6 +21,11 @@ def write_vtp(mesh: SurfaceMesh, path: Path) -> None:
         stream.write(
             '<VTKFile type="PolyData" version="0.1" byte_order="LittleEndian">\n'
             "<PolyData>\n"
+            "<FieldData>\n"
+            '<Array type="String" Name="SPACE" NumberOfTuples="1" format="ascii">\n'
+            # VTK ASCII string arrays use null-terminated character codes.
+            "76 80 83 0\n"
+            "</Array>\n</FieldData>\n"
             f'<Piece NumberOfPoints="{len(points)}" NumberOfPolys="{len(faces)}" '
             'NumberOfVerts="0" NumberOfLines="0" NumberOfStrips="0">\n'
             '<Points><DataArray type="Float64" NumberOfComponents="3" '

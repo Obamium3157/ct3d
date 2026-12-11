@@ -12,7 +12,14 @@ from ct3d.pipeline import build_case_meshes
 
 
 def _read_vtp(path: Path) -> SurfaceMesh:
-    piece = ElementTree.parse(path).find("./PolyData/Piece")
+    polydata = ElementTree.parse(path).find("./PolyData")
+    assert polydata is not None
+    space = polydata.find("./FieldData/Array[@Name='SPACE']")
+    assert space is not None and space.text is not None
+    assert space.attrib["type"] == "String"
+    assert space.attrib["NumberOfTuples"] == "1"
+    assert bytes(map(int, space.text.split())) == b"LPS\0"
+    piece = polydata.find("Piece")
     assert piece is not None
     points = piece.findtext("./Points/DataArray")
     connectivity = piece.findtext("./Polys/DataArray[@Name='connectivity']")
@@ -79,9 +86,22 @@ def test_mesh_smoothing_publishes_separate_vtp_and_preserves_mask(
     ).read_bytes()
 
     raw = _read_vtp(smooth_run / "label_7.vtp")
+    other = _read_vtp(raw_run / "label_12.vtp")
     smoothed = _read_vtp(smooth_run / "label_7_smoothed.vtp")
     center = image.TransformIndexToPhysicalPoint((6, 4, 2))
     np.testing.assert_allclose(raw.vertices_lps_mm, expected.vertices_lps_mm)
+    np.testing.assert_array_equal(
+        raw.vertices_lps_mm.min(axis=0), [4.375, -17.25, 33.75]
+    )
+    np.testing.assert_array_equal(
+        raw.vertices_lps_mm.max(axis=0), [5.625, -16.75, 36.25]
+    )
+    np.testing.assert_array_equal(
+        other.vertices_lps_mm.min(axis=0), [5.625, -19.75, 36.25]
+    )
+    np.testing.assert_array_equal(
+        other.vertices_lps_mm.max(axis=0), [9.375, -18.25, 41.25]
+    )
     # For a single voxel, the neighbors of each vertex average to the center.
     np.testing.assert_allclose(
         smoothed.vertices_lps_mm - center, 0.36 * (expected.vertices_lps_mm - center)

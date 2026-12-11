@@ -121,7 +121,7 @@ def build_case_meshes(
     return case.run_stage(
         "04_meshes",
         write_meshes,
-        version="2",
+        version="3",
         inputs={"labels": source},
         parameters={
             "source_run_id": history.current,
