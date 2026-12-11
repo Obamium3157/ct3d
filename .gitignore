@@ -8,7 +8,6 @@ __pycache__/
 .eggs/
 build/
 dist/
-/CT3D.exe
 
 # =========================
 # Virtual environments
