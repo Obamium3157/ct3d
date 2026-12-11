@@ -104,7 +104,8 @@ Trajectory (JSON) ──► viz + отчёт (зазоры, длина, пред
 | D-14 Ресэмплинг | Один раз на входе: линейный или B-spline для КТ, nearest для масок. Результат кэшируется, оригинал не меняется |
 | D-15 ROI | Обрезка по bounding box с сохранением физического origin. Смещение хранится в манифесте, чтобы результаты возвращались в исходные координаты |
 
-Ключевые типы (`core/models.py`):
+Ключевые типы (`ct3d.core.models`). Реализация `Grid` находится в
+`ct3d.core.grid`.
 
 ```python
 @dataclass(frozen=True)
@@ -112,14 +113,24 @@ class Grid:
     size: tuple[int, int, int]          # (z, y, x)
     spacing: tuple[float, float, float] # мм, (z, y, x)
     origin: tuple[float, float, float]  # LPS, мм
-    direction: np.ndarray               # 3x3
+    direction: np.ndarray              # 3×3, столбцы — оси изображения x, y, z в LPS
 
     def index_to_physical(self, idx): ...
     def physical_to_index(self, pt): ...
 
+@dataclass(frozen=True)
+class VolumeMetadata:
+    case_id: str | None = None         # псевдоним кейса
+    contrast_phase: str | None = None  # фаза контраста, если известна
+
+@dataclass
+class Volume:
+    image: sitk.Image                   # скалярный 3D int16, значения в HU
+    metadata: VolumeMetadata
+
 @dataclass
 class LabelMap:
-    image: sitk.Image                   # мультилейбл, int16
+    image: sitk.Image                   # скалярный 3D мультилейбл, int16 или uint8
     names: dict[int, str]               # свой ID -> имя структуры
 
 @dataclass
