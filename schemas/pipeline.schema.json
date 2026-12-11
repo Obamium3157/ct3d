@@ -192,6 +192,12 @@
         "roi_subset": {
           "title": "Roi Subset",
           "type": "boolean"
+        },
+        "timeout_seconds": {
+          "default": 3600.0,
+          "exclusiveMinimum": 0,
+          "title": "Timeout Seconds",
+          "type": "number"
         }
       },
       "required": [

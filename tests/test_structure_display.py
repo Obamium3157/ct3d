@@ -24,7 +24,7 @@ def test_slicer_updates_display_styles_from_yaml(
     aorta = _model(mesh_run / "label_1.vtp")
     smoothed = _model(mesh_run / "label_1_smoothed.vtp")
     bowel = _model(mesh_run / "label_20.vtp")
-    unknown = _model(mesh_run / "label_7.vtp")
+    unknown = _model(mesh_run / "label_32767.vtp")
     other_run = _model(tmp_path / "other-run" / "label_1.vtp")
     without_storage = Mock()
     without_storage.GetStorageNode.return_value = None

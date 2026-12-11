@@ -8,6 +8,8 @@
 | TorchVision 0.22.1 | [BSD-3-Clause](https://github.com/pytorch/vision/blob/v0.22.1/LICENSE) |
 | Веса `total` и `total_fast` | [Открытая задача `total` под Apache-2.0](https://github.com/wasserth/TotalSegmentator/blob/v2.18.0/README.md#subtasks), [релиз весов `v2.0.0-weights`](https://github.com/wasserth/TotalSegmentator/releases/tag/v2.0.0-weights) |
 | `example_ct_sm.nii.gz` | [Публичный тестовый образец TotalSegmentator](https://github.com/wasserth/TotalSegmentator/blob/184fa4765456492b2ab81a981cc387465906b003/tests/reference_files/example_ct_sm.nii.gz) из репозитория под [Apache-2.0](https://github.com/wasserth/TotalSegmentator/blob/v2.18.0/LICENSE) |
+| `example_seg_fast.nii.gz` | [Маска регрессии из тестов TotalSegmentator](https://github.com/wasserth/TotalSegmentator/blob/184fa4765456492b2ab81a981cc387465906b003/tests/reference_files/example_seg_fast.nii.gz) из репозитория под [Apache-2.0](https://github.com/wasserth/TotalSegmentator/blob/v2.18.0/LICENSE) |
+| AMOS22 CT | Ji и соавт., [официальный выпуск на Zenodo](https://zenodo.org/records/7262581) под CC BY 4.0, [зеркало NIfTI на Hugging Face](https://huggingface.co/datasets/MedOtter/amos22-ct-dataset/tree/c67f7c01e66277038d87975b03b73ece489a3035). В описании внутри исходного архива указана CC BY-SA 4.0. Для проверки используются только локальные копии КТ и масок, с атрибуцией источника. |
 
 Транзитивные библиотеки и хэши пакетов зафиксированы в [`segmentation/uv.lock`](segmentation/uv.lock).
 
