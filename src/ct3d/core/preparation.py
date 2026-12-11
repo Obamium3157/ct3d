@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from math import ceil, isfinite, prod
+from threading import Event
 
 import numpy as np
 import SimpleITK as sitk
@@ -10,6 +11,7 @@ from numpy.typing import NDArray
 # SciPy does not ship type annotations for ndimage.
 from scipy.ndimage import map_coordinates  # type: ignore[import-untyped]
 
+from ct3d.core.cancellation import check_cancelled
 from ct3d.core.grid import Grid
 from ct3d.core.models import LabelMap, Volume
 
@@ -68,7 +70,11 @@ def _source_axis_coordinates(
 
 
 def _resample_ct(
-    image: sitk.Image, source: Grid, target: Grid, offset: tuple[int, int, int]
+    image: sitk.Image,
+    source: Grid,
+    target: Grid,
+    offset: tuple[int, int, int],
+    cancelled: Event | None,
 ) -> sitk.Image:
     # Account for the source, NumPy result and its SimpleITK copy, three
     # per-axis coordinate arrays, and one plane of float64 indices and samples.
@@ -105,6 +111,7 @@ def _resample_ct(
         coordinates[2] = x[None, :]
         samples = np.empty((y.size, x.size), dtype=np.float64)
         for plane, source_z in enumerate(z):
+            check_cancelled(cancelled)
             coordinates[0].fill(source_z)
             map_coordinates(
                 pixels,
@@ -118,6 +125,7 @@ def _resample_ct(
             np.floor(samples, out=samples)
             output[plane, : y.size, : x.size] = samples
 
+    check_cancelled(cancelled)
     result = sitk.GetImageFromArray(output)
     # SimpleITK stores spacing in (x, y, z). Its setters lack annotations.
     result.SetSpacing(target.spacing[::-1])  # type: ignore[no-untyped-call]
@@ -127,7 +135,11 @@ def _resample_ct(
 
 
 def prepare_volume(
-    volume: Volume, *, spacing_mm: float, roi: Roi | None = None
+    volume: Volume,
+    *,
+    spacing_mm: float,
+    roi: Roi | None = None,
+    cancelled: Event | None = None,
 ) -> Volume:
     """Linearly resample int16 CT in LPS mm to an isotropic grid or its ROI.
 
@@ -136,8 +148,10 @@ def prepare_volume(
     source use -1024 HU. Values are rounded for int16 storage.
 
     Raises ValueError for invalid spacing, an ROI outside the working grid or
-    a target whose estimated buffer usage reaches the RAM budget.
+    a target whose estimated buffer usage reaches the RAM budget. Raises
+    CancelledError on cancellation.
     """
+    check_cancelled(cancelled)
     if not isfinite(spacing_mm) or spacing_mm <= 0:
         raise ValueError("working spacing must be positive and finite in mm")
     source = volume.grid
@@ -163,7 +177,9 @@ def prepare_volume(
             full_grid.direction,
         )
 
-    return Volume(_resample_ct(volume.image, source, target, offset), volume.metadata)
+    image = _resample_ct(volume.image, source, target, offset, cancelled)
+    check_cancelled(cancelled)
+    return Volume(image, volume.metadata)
 
 
 def resample_labels(labels: LabelMap, target: Grid) -> LabelMap:

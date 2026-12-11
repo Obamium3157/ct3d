@@ -1,6 +1,7 @@
 """Exercise the registered module in a fresh Slicer process with --testing."""
 
 import traceback
+from concurrent.futures import CancelledError
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -123,6 +124,33 @@ def check_pipeline(widget, source: Path, root: Path) -> None:
         assert str(mask) in widget.pipeline_status.text
         assert widget.pipeline_progress.value == widget.pipeline_progress.maximum == 3
         assert widget.pipeline_warnings.visible
+
+    released = Event()
+
+    def cancelled_pipeline(
+        path, dicom, output, config, profile, cancelled, progress, message
+    ):
+        progress("00_preparation")
+        assert cancelled.wait(5)
+        assert released.wait(5)
+        raise CancelledError
+
+    with (
+        patch.object(widget.logic, "run_pipeline", side_effect=cancelled_pipeline),
+        patch("qt.QFileDialog") as dialog,
+    ):
+        dialog.getExistingDirectory.return_value = str(root)
+        widget.pipeline_button.click()
+        try:
+            wait_for_stage("Подготовка")
+            QTimer.singleShot(0, widget.cancel_import_button.click)
+            wait_for_stage("Отмена обработки")
+            assert not widget.pipeline_button.enabled
+        finally:
+            released.set()
+            wait_for_import(widget)
+        assert widget.pipeline_status.text == "Обработка отменена."
+        assert widget.pipeline_button.enabled
 
     with patch("qt.QFileDialog") as dialog:
         dialog.getOpenFileName.return_value = str(root / "missing.nii")

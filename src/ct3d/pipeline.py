@@ -13,6 +13,7 @@ import SimpleITK as sitk
 from numpy.typing import NDArray
 from pydantic import JsonValue
 
+from ct3d.core.cancellation import check_cancelled
 from ct3d.core.case import CaseDirectory
 from ct3d.core.config import (
     ComposeConfig,
@@ -62,8 +63,7 @@ def run_pipeline(
     cancellation. Completed stages remain available if a later stage fails.
     Input, configuration, segmentation and filesystem errors propagate.
     """
-    if cancelled.is_set():
-        raise CancelledError
+    check_cancelled(cancelled)
     case = CaseDirectory(root=root)
     log_path = case.path / "logs" / "pipeline.log"
     stage = "00_input"
@@ -71,8 +71,7 @@ def run_pipeline(
 
     def begin(name: str) -> None:
         nonlocal stage
-        if cancelled.is_set():
-            raise CancelledError
+        check_cancelled(cancelled)
         stage = name
         logger.info("%s started", stage)
         progress(stage)
@@ -84,8 +83,7 @@ def run_pipeline(
 
     def write_input(workspace: Path) -> Grid:
         volume = load_nifti_volume(source)
-        if cancelled.is_set():
-            raise CancelledError
+        check_cancelled(cancelled)
         # Strip source metadata before publishing the CT voxels and grid.
         # SimpleITK's generated metadata methods have no annotations.
         for key in volume.image.GetMetaDataKeys():  # type: ignore[no-untyped-call]
@@ -100,7 +98,9 @@ def run_pipeline(
         try:
             begin("00_input")
             if dicom:
-                import_dicom_series(source, case=case, profile=profile)
+                import_dicom_series(
+                    source, case=case, profile=profile, cancelled=cancelled
+                )
             else:
                 case.run_stage(
                     "00_input",
@@ -109,9 +109,12 @@ def run_pipeline(
                     inputs={"volume": source},
                     parameters={"format": "nifti"},
                     profile=profile,
+                    cancelled=cancelled,
                 )
             begin("00_preparation")
-            prepare_working_volume(case, config=config, profile=profile)
+            prepare_working_volume(
+                case, config=config, profile=profile, cancelled=cancelled
+            )
 
             begin("01_segmentation")
             segmenter = TotalSegmentator(
@@ -153,14 +156,16 @@ def prepare_working_volume(
     config: PipelineConfig | None = None,
     profile: Literal["debug", "standard", "cpu"] | None = None,
     force: bool = False,
+    cancelled: Event | None = None,
 ) -> Path:
     """Publish the current input CT on the selected working grid in LPS mm.
 
     ROI bounds are voxel indices (z, y, x) on the uncropped working grid.
     Returns the cached or newly published run directory. Raises ValueError
     for a missing import, invalid ROI or a working grid over the RAM budget.
-    Image and filesystem errors propagate.
+    Raises CancelledError on cancellation. Image and filesystem errors propagate.
     """
+    check_cancelled(cancelled)
     history = case.read_manifest().stages.get("00_input")
     if history is None:
         raise ValueError("import the source CT before preparing a working volume")
@@ -183,7 +188,10 @@ def prepare_working_volume(
         volume = Volume(
             sitk.ReadImage(str(source)), VolumeMetadata(case_id=case.path.name)
         )
-        working = prepare_volume(volume, spacing_mm=spacing_mm, roi=roi)
+        working = prepare_volume(
+            volume, spacing_mm=spacing_mm, roi=roi, cancelled=cancelled
+        )
+        check_cancelled(cancelled)
         sitk.WriteImage(working.image, str(workspace / _VOLUME_FILE))
 
     return case.run_stage(
@@ -194,6 +202,7 @@ def prepare_working_volume(
         parameters=parameters,
         profile=profile,
         force=force,
+        cancelled=cancelled,
     )
 
 
@@ -249,19 +258,15 @@ def save_case_edits(
     if modified.shape != grid.size or modified.dtype != np.int16:
         raise ValueError("Ожидается карта меток int16 на сетке выбранной КТ.")
 
-    def check_cancelled() -> None:
-        if cancelled is not None and cancelled.is_set():
-            raise CancelledError
-
     def write_edits(workspace: Path) -> Grid:
-        check_cancelled()
         auto = load_nifti_labels(auto_path, structures, reference_grid=grid)
+        check_cancelled(cancelled)
         changes = np.empty_like(modified)
         # SimpleITK's NumPy view and the edited map both use (z, y, x).
         for source, target, delta in zip(
             sitk.GetArrayViewFromImage(auto.image), modified, changes, strict=True
         ):
-            check_cancelled()
+            check_cancelled(cancelled)
             if set(np.unique(target)) - names - {0}:
                 raise ValueError("Правки содержат неизвестные метки.")
             delta.fill(UNCHANGED)
@@ -272,7 +277,6 @@ def save_case_edits(
         sitk.WriteImage(
             image, str(workspace / _EDITS_FILE), True, imageIO="NrrdImageIO"
         )
-        check_cancelled()
         return auto.grid
 
     return (
@@ -283,6 +287,7 @@ def save_case_edits(
             inputs={"auto_labels": auto_path},
             parameters={},
             force=True,
+            cancelled=cancelled,
         )
         / _EDITS_FILE
     )

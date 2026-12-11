@@ -93,15 +93,20 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
         return CT3DPlannerParameters(super().getParameterNode())
 
     @staticmethod
-    def read_ct(path: str, *, dicom: bool) -> "Volume":
+    def read_ct(path: str, *, dicom: bool, cancelled: Event | None = None) -> "Volume":
         """Read a CT on a worker thread without accessing the MRML scene."""
+        from ct3d.core.cancellation import check_cancelled
+
+        check_cancelled(cancelled)
         if dicom:
             from ct3d.io.dicom_loader import load_dicom_series
 
-            return load_dicom_series(path)
+            return load_dicom_series(path, cancelled=cancelled)
         from ct3d.io.nifti_loader import load_nifti_volume
 
-        return load_nifti_volume(path)
+        volume = load_nifti_volume(path)
+        check_cancelled(cancelled)
+        return volume
 
     @staticmethod
     def run_pipeline(
@@ -165,12 +170,17 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
 
     @staticmethod
     def prepare_segmentation(
-        path: str, grid: "Grid", version: Path | None = None
+        path: str,
+        grid: "Grid",
+        version: Path | None = None,
+        *,
+        cancelled: Event | None = None,
     ) -> _PreparedSegmentation:
         """Build surfaces in local RAS mm on a worker without accessing MRML."""
         import SimpleITK as sitk
         from vtk.util.numpy_support import numpy_to_vtk
 
+        from ct3d.core.cancellation import check_cancelled
         from ct3d.core.config import (
             ConfigError,
             load_pipeline_config,
@@ -179,6 +189,7 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
         from ct3d.io.nifti_loader import load_nifti_labels
         from ct3d.pipeline import load_case_edits, segmentation_case_path
 
+        check_cancelled(cancelled)
         try:
             structures = load_structures_config(_STRUCTURES_CONFIG)
         except ConfigError:
@@ -192,6 +203,7 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
                 source, grid, structures, config.postprocess.compose, version
             )
 
+        check_cancelled(cancelled)
         shared = slicer.vtkOrientedImageData()
         # VTK dimensions are (x, y, z). Flatten the (z, y, x) view with x fastest.
         shared.SetDimensions(*grid.size[::-1])
@@ -206,6 +218,7 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
         segmentation.SetSourceRepresentationName(representation)
         opacities = {}
         for label_id, name in labels.names.items():
+            check_cancelled(cancelled)
             style = structures.structures[name]
             segment_id = str(label_id)
             segment = slicer.vtkSegment()
@@ -221,6 +234,7 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
         surface = slicer.vtkSegmentationConverter.GetClosedSurfaceRepresentationName()
         if labels.names and not segmentation.CreateRepresentation(surface):
             raise RuntimeError("Не удалось построить 3D-поверхности сегментов.")
+        check_cancelled(cancelled)
         auto_source = source if segmentation_case_path(source) is not None else None
         return _PreparedSegmentation(grid, segmentation, opacities, auto_source)
 
@@ -340,8 +354,9 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             Future[Volume] | Future[_PreparedSegmentation] | Future[Path] | None
         ) = None
         self._reference_volume: slicer.vtkMRMLScalarVolumeNode | None = None
-        self._save_cancel: Event | None = None
-        self._pipeline_cancel: Event | None = None
+        self._job_cancel = Event()
+        self._saving_edits = False
+        self._running_pipeline = False
         self._pipeline_events: SimpleQueue[str | PipelineMessage] = SimpleQueue()
         self._pipeline_source: tuple[Path, bool] | None = None
         self._loading_edits = False
@@ -578,7 +593,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if not directory or self._import is not None:
             return
         source, dicom = self._pipeline_source
-        self._pipeline_cancel = Event()
+        self._running_pipeline = True
         self._pipeline_events = SimpleQueue()
         self.pipeline_status.text = "Запуск обработки…"
         self.pipeline_progress.setValue(0)
@@ -593,7 +608,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             Path(directory),
             self._pipeline_config,
             self.pipeline_profile.currentText,
-            self._pipeline_cancel,
+            self._job_cancel,
             self._pipeline_events.put,
             self._pipeline_events.put,
         )
@@ -624,7 +639,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if self._import is not None:
             return
         self._import = self._import_executor.submit(
-            self.logic.read_ct, path, dicom=dicom
+            self.logic.read_ct, path, dicom=dicom, cancelled=self._job_cancel
         )
         self._show_import_progress()
 
@@ -643,6 +658,8 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         volume: slicer.vtkMRMLScalarVolumeNode,
         version: Path | None = None,
     ) -> None:
+        if self._import is not None:
+            return
         try:
             grid = self.logic.ct_grid(volume)
         except ImportError:
@@ -656,7 +673,11 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._reference_volume = volume
         self._loading_edits = version is not None
         self._import = self._import_executor.submit(
-            self.logic.prepare_segmentation, path, grid, version
+            self.logic.prepare_segmentation,
+            path,
+            grid,
+            version,
+            cancelled=self._job_cancel,
         )
         self._show_import_progress()
 
@@ -677,13 +698,13 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 "Не удалось получить правки на сетке выбранной КТ."
             )
             return
-        self._save_cancel = Event()
+        self._saving_edits = True
         self._import = self._import_executor.submit(
             self.logic.save_edits,
             Path(node.GetAttribute(_AUTO_SOURCE)),
             grid,
             layers,
-            self._save_cancel,
+            self._job_cancel,
         )
         self._show_import_progress()
 
@@ -722,12 +743,12 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._update_segmentation_controls()
         self.cancel_import_button.text = (
             "Отменить обработку"
-            if self._pipeline_cancel is not None
+            if self._running_pipeline
             else "Отменить сохранение"
-            if self._save_cancel is not None
+            if self._saving_edits
             else "Отменить импорт"
         )
-        if self._pipeline_cancel is None:
+        if not self._running_pipeline:
             self.import_progress.show()
         self.cancel_import_button.show()
         self._import_timer.start()
@@ -735,11 +756,11 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def _cancel_import(self) -> None:
         if self._import is not None:
             self._import_cancelled = True
-            if self._save_cancel is not None:
-                self._save_cancel.set()
-            if self._pipeline_cancel is not None:
-                self._pipeline_cancel.set()
+            self._job_cancel.set()
+            if self._running_pipeline:
                 self.pipeline_status.text = "Отмена обработки…"
+            else:
+                slicer.util.showStatusMessage("Отмена операции…", 5000)
             self._import.cancel()
             self.cancel_import_button.hide()
 
@@ -747,7 +768,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         future = self._import
         # If finished, all notifications are already available to drain.
         finished = future is not None and future.done()
-        processing = self._pipeline_cancel is not None
+        processing = self._running_pipeline
         if processing:
             while True:
                 try:
@@ -773,9 +794,9 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._import = None
         reference = self._reference_volume
         self._reference_volume = None
-        saving = self._save_cancel is not None
-        self._save_cancel = None
-        self._pipeline_cancel = None
+        saving = self._saving_edits
+        self._job_cancel = Event()
+        self._saving_edits = self._running_pipeline = False
         loading_edits = self._loading_edits
         self._loading_edits = False
         self.import_progress.hide()
@@ -788,6 +809,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self._finish_pipeline(future)
             return
         if self._import_cancelled and not saving:
+            slicer.util.showStatusMessage("Операция отменена.", 5000)
             return
         try:
             result = future.result()
@@ -801,6 +823,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 return
             volume = self.logic.add_ct_volume(result)
         except CancelledError:
+            slicer.util.showStatusMessage("Операция отменена.", 5000)
             return
         except ImportError:
             slicer.util.errorDisplay(

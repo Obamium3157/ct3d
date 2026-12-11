@@ -102,8 +102,13 @@ def test_pipeline_publishes_case_and_cancels_worker(tmp_path, monkeypatch) -> No
     assert source.name not in (case.path / "manifest.json").read_text(encoding="utf-8")
 
     worker.write_text(
-        "import sys, time\nprint('worker ready', file=sys.stderr, flush=True)\n"
-        "time.sleep(60)\n",
+        "import subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-I', '-c', "
+        '"from pathlib import Path; import sys, time; '
+        "output = Path('partial.nii.gz').open('wb'); "
+        "output.write(b'partial'); output.flush(); "
+        "print('worker ready', file=sys.stderr, flush=True); time.sleep(60)\"])\n"
+        "child.wait()\n",
         encoding="utf-8",
     )
     with ThreadPoolExecutor() as pool:
@@ -128,6 +133,7 @@ def test_pipeline_publishes_case_and_cancels_worker(tmp_path, monkeypatch) -> No
 
     assert list(root.glob("*/01_segmentation/*/auto_labels.nii.gz")) == [mask]
     assert not list(root.glob("*/01_segmentation/.pending-*"))
+    assert not list(root.glob("*/.totalseg-*"))
     assert messages == [warning]
 
     cancelled.clear()
@@ -141,6 +147,40 @@ def test_pipeline_publishes_case_and_cancels_worker(tmp_path, monkeypatch) -> No
     assert f"ERROR 01_segmentation: {detail}" in Path(log_path).read_text(
         encoding="utf-8"
     )
+
+
+@pytest.mark.parametrize("aborted_stage", ["00_input", "00_preparation"])
+def test_pipeline_cancels_during_volume_write(tmp_path, monkeypatch, aborted_stage):
+    source = tmp_path / "synthetic.nii"
+    sitk.WriteImage(sitk.Image([5, 6, 7], sitk.sitkInt16), str(source))
+    cancelled = Event()
+    write = sitk.WriteImage
+
+    def write_and_cancel(image, path):
+        write(image, path)
+        if Path(path).parents[1].name == aborted_stage:
+            cancelled.set()
+
+    monkeypatch.setattr(sitk, "WriteImage", write_and_cancel)
+    root = tmp_path / "cases"
+    stages: list[str] = []
+    with pytest.raises(CancelledError):
+        pipeline.run_pipeline(
+            source,
+            dicom=False,
+            root=root,
+            config=load_pipeline_config(),
+            structures=load_structures_config(),
+            profile="cpu",
+            cancelled=cancelled,
+            progress=stages.append,
+        )
+
+    (directory,) = root.iterdir()
+    case = CaseDirectory(directory.name, root=root)
+    assert list(case.read_manifest().stages) == stages[:-1]
+    assert stages[-1] == aborted_stage
+    assert not list((directory / aborted_stage).iterdir())
 
 
 @pytest.mark.parametrize(("dicom", "error"), [(True, DicomReadError), (False, OSError)])
