@@ -33,6 +33,19 @@ def test_repository_configs_load() -> None:
     assert pipeline.profiles.debug.fast
     assert pipeline.profiles.cpu.device == "cpu"
     assert pipeline.postprocess.compose.priority == "edits"
+    assert not pipeline.mesh_smoothing.enabled
+    assert pipeline.mesh_decimation.max_triangles is None
+
+
+def test_pipeline_config_without_mesh_smoothing_remains_valid(tmp_path: Path) -> None:
+    path = tmp_path / "pipeline.yaml"
+    path.write_text(
+        _PIPELINE.read_text(encoding="utf-8").split("\nmesh_smoothing:")[0],
+        encoding="utf-8",
+    )
+
+    assert not load_pipeline_config(path).mesh_smoothing.enabled
+    assert load_pipeline_config(path).mesh_decimation.max_triangles is None
 
 
 def test_postprocessing_can_be_enabled_from_yaml(tmp_path: Path) -> None:
@@ -66,6 +79,14 @@ def test_postprocessing_can_be_enabled_from_yaml(tmp_path: Path) -> None:
         ("radius_mm: 0.0", "radius_mm: -1", r"smoothing\.radius_mm"),
         ("radius_mm: 0.0", "radius_mm: .inf", r"smoothing\.radius_mm"),
         ("max_volume_mm3: null", "max_volume_mm3: '5'", r"fill_holes\.max_volume_mm3"),
+        ("iterations: 5", "iterations: 0", r"mesh_smoothing\.iterations"),
+        ("relaxation: 0.3", "relaxation: 0.6", r"mesh_smoothing\.relaxation"),
+        ("max_triangles: null", "max_triangles: 0", r"mesh_decimation\.max_triangles"),
+        (
+            "max_surface_error_mm: 1.0",
+            "max_surface_error_mm: -0.5",
+            r"mesh_decimation\.max_surface_error_mm",
+        ),
     ],
 )
 def test_pipeline_rejects_invalid_fields(
@@ -94,6 +115,8 @@ def test_pipeline_rejects_invalid_fields(
         ("avoid_weight: 5.0", "", "requires avoid_weight"),
         ("role: avoid", "role: penetrable", "requires traversal_cost"),
         ("opacity: 0.9", "opacity: 1.1", r"structures\.aorta\.opacity"),
+        ("[0.85, 0.1, 0.1]", "[0.85, 0.1]", r"structures\.aorta\.color"),
+        ("[0.85, 0.1, 0.1]", "[0.85, -0.1, 0.1]", r"structures\.aorta\.color\.1"),
         ("  aorta:", "  Aorta:", r"structures\.Aorta"),
     ],
 )

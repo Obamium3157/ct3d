@@ -8,7 +8,7 @@ import SimpleITK as sitk
 from ct3d.core.case import CaseDirectory
 from ct3d.core.config import ComposeConfig, load_pipeline_config
 from ct3d.core.models import LabelMap
-from ct3d.pipeline import postprocess_case, restore_edits, save_edits
+from ct3d.pipeline import build_case_meshes, postprocess_case, restore_edits, save_edits
 from ct3d.postprocess import compose
 
 
@@ -129,3 +129,22 @@ def test_empty_edit_version_restores_automatic_labels(tmp_path: Path) -> None:
     save_edits(case, LabelMap(_image([-1, -1]), {}))
     effective = postprocess_case(case)
     assert _values(sitk.ReadImage(str(effective / "labels.nii.gz"))) == [1, 0]
+
+
+def test_meshes_follow_effective_labels_after_edit_and_restore(tmp_path: Path) -> None:
+    case = CaseDirectory(root=tmp_path)
+    _publish_auto(case, [1, 0])
+    baseline = save_edits(case, LabelMap(_image([-1, -1]), {}))
+    postprocess_case(case)
+    original_meshes = build_case_meshes(case)
+    assert {path.name for path in original_meshes.glob("*.vtp")} == {"label_1.vtp"}
+
+    save_edits(case, LabelMap(_image([0, 2]), {2: "manual"}))
+    postprocess_case(case)
+    edited_meshes = build_case_meshes(case)
+    assert edited_meshes != original_meshes
+    assert {path.name for path in edited_meshes.glob("*.vtp")} == {"label_2.vtp"}
+
+    restore_edits(case, baseline.name)
+    postprocess_case(case)
+    assert build_case_meshes(case) == original_meshes

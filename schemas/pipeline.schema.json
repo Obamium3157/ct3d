@@ -84,6 +84,59 @@
       "title": "FillHolesConfig",
       "type": "object"
     },
+    "MeshDecimationConfig": {
+      "additionalProperties": false,
+      "description": "Triangle cap and surface deviation budget for a single mesh.",
+      "properties": {
+        "max_triangles": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Triangles"
+        },
+        "max_surface_error_mm": {
+          "default": 1.0,
+          "minimum": 0,
+          "title": "Max Surface Error Mm",
+          "type": "number"
+        }
+      },
+      "title": "MeshDecimationConfig",
+      "type": "object"
+    },
+    "MeshSmoothingConfig": {
+      "additionalProperties": false,
+      "description": "Uniform Laplacian smoothing settings for mesh vertices.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "iterations": {
+          "default": 5,
+          "minimum": 1,
+          "title": "Iterations",
+          "type": "integer"
+        },
+        "relaxation": {
+          "default": 0.3,
+          "exclusiveMinimum": 0,
+          "maximum": 0.5,
+          "title": "Relaxation",
+          "type": "number"
+        }
+      },
+      "title": "MeshSmoothingConfig",
+      "type": "object"
+    },
     "PostprocessConfig": {
       "additionalProperties": false,
       "description": "Settings for composition, component filtering, hole filling, smoothing.",
@@ -202,7 +255,7 @@
     }
   },
   "additionalProperties": false,
-  "description": "Segmentation profiles and shared postprocessing parameters.",
+  "description": "Segmentation profiles and shared postprocessing and meshing parameters.",
   "properties": {
     "schema_version": {
       "maximum": 1,
@@ -224,6 +277,12 @@
     },
     "postprocess": {
       "$ref": "#/$defs/PostprocessConfig"
+    },
+    "mesh_smoothing": {
+      "$ref": "#/$defs/MeshSmoothingConfig"
+    },
+    "mesh_decimation": {
+      "$ref": "#/$defs/MeshDecimationConfig"
     }
   },
   "required": [

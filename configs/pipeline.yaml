@@ -37,3 +37,10 @@ postprocess:
   smoothing:
     enabled: false
     radius_mm: 0.0
+mesh_smoothing:
+  enabled: false
+  iterations: 5
+  relaxation: 0.3
+mesh_decimation:
+  max_triangles: null
+  max_surface_error_mm: 1.0
