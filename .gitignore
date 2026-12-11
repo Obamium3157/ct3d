@@ -71,6 +71,8 @@ desktop.ini
 # =========================
 # Medical imaging data
 # =========================
+/cases/
+
 # DICOM
 *.dcm
 *.dicom

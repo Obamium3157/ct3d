@@ -63,11 +63,28 @@ mypy --version
 
 ## Быстрый старт
 
-```bash
-ct3d run ./dicom_folder --out ./cases/case_001 --profile standard
+`CaseDirectory` автоматически создаёт директорию кейса и `manifest.json`.
+Этот пример публикует условный отчёт и при повторном запуске берёт его из кэша.
+
+```python
+from pathlib import Path
+
+from ct3d.core.case import CaseDirectory
+
+
+def write_report(output_dir: Path) -> None:
+    (output_dir / "report.txt").write_text("Example report", encoding="utf-8")
+
+
+case = CaseDirectory("case_001")
+report_dir = case.run_stage(
+    "reports", write_report, version="1", inputs={}, parameters={}
+)
 ```
 
-Результат окажется в директории кейса: маски, меши, манифест с версиями и параметрами. Профили: `debug` (быстрый, 3 мм, только для отладки), `standard` (1,5 мм), `cpu`.
+`CaseDirectory()` без аргументов выдаёт случайный псевдоним. Для этапов,
+читающих файлы, передайте пути во входах по логическим именам, например
+`inputs={"volume": volume_path}`. См. [контракт хранения](docs/architecture.md#5-директория-кейса-и-кэширование).
 
 ## Структура репозитория
 

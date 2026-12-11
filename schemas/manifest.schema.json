@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "JsonValue": {},
+    "StageHistory": {
+      "additionalProperties": false,
+      "description": "Published runs in publication order and the ID of the selected run.",
+      "properties": {
+        "current": {
+          "pattern": "^[a-f0-9]{32}$",
+          "title": "Current",
+          "type": "string"
+        },
+        "runs": {
+          "items": {
+            "$ref": "#/$defs/StageRun"
+          },
+          "minItems": 1,
+          "title": "Runs",
+          "type": "array"
+        }
+      },
+      "required": [
+        "current",
+        "runs"
+      ],
+      "title": "StageHistory",
+      "type": "object"
+    },
+    "StageRun": {
+      "additionalProperties": false,
+      "description": "Provenance and relative output filenames for a published stage run.",
+      "properties": {
+        "run_id": {
+          "pattern": "^[a-f0-9]{32}$",
+          "title": "Run Id",
+          "type": "string"
+        },
+        "version": {
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        },
+        "profile": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Profile"
+        },
+        "parameters": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Parameters",
+          "type": "object"
+        },
+        "input_hashes": {
+          "additionalProperties": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "title": "Input Hashes",
+          "type": "object"
+        },
+        "cache_key": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Cache Key",
+          "type": "string"
+        },
+        "outputs": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Outputs",
+          "type": "array"
+        }
+      },
+      "required": [
+        "run_id",
+        "version",
+        "profile",
+        "parameters",
+        "input_hashes",
+        "cache_key",
+        "outputs"
+      ],
+      "title": "StageRun",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Schema version one of the case manifest.",
+  "properties": {
+    "schema_version": {
+      "maximum": 1,
+      "minimum": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "case_id": {
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+      "title": "Case Id",
+      "type": "string"
+    },
+    "stages": {
+      "additionalProperties": {
+        "$ref": "#/$defs/StageHistory"
+      },
+      "propertyNames": {
+        "enum": [
+          "00_input",
+          "01_segmentation",
+          "02_edits",
+          "03_effective",
+          "04_meshes",
+          "05_planning",
+          "reports"
+        ]
+      },
+      "title": "Stages",
+      "type": "object"
+    }
+  },
+  "required": [
+    "schema_version",
+    "case_id",
+    "stages"
+  ],
+  "title": "CaseManifest",
+  "type": "object"
+}
