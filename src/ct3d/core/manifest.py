@@ -20,6 +20,7 @@ from .grid import Grid
 CASE_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
 Stage = Literal[
     "00_input",
+    "00_preparation",
     "01_segmentation",
     "02_edits",
     "03_effective",
@@ -33,7 +34,9 @@ _RunID = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 _CaseID = Annotated[str, Field(pattern=CASE_ID_PATTERN)]
 _PositiveInt = Annotated[int, Field(gt=0)]
 _PositiveFloat = Annotated[float, Field(gt=0)]
-_Vector = tuple[float, float, float]
+# A manifest-level migration receives decoded JSON arrays as Python lists.
+# Allow tuple conversion for the containers while keeping their elements strict.
+_Vector = Annotated[tuple[float, float, float], Field(strict=False)]
 
 
 class ManifestError(ValueError):
@@ -47,10 +50,14 @@ class _ManifestModel(BaseModel):
 class GridMetadata(_ManifestModel):
     """LPS geometry in mm. Size and spacing use (z, y, x) order."""
 
-    size: tuple[_PositiveInt, _PositiveInt, _PositiveInt]
-    spacing: tuple[_PositiveFloat, _PositiveFloat, _PositiveFloat]
+    size: Annotated[
+        tuple[_PositiveInt, _PositiveInt, _PositiveInt], Field(strict=False)
+    ]
+    spacing: Annotated[
+        tuple[_PositiveFloat, _PositiveFloat, _PositiveFloat], Field(strict=False)
+    ]
     origin: _Vector
-    direction: tuple[_Vector, _Vector, _Vector]
+    direction: Annotated[tuple[_Vector, _Vector, _Vector], Field(strict=False)]
 
     @model_validator(mode="after")
     def _validate_geometry(self) -> "GridMetadata":
@@ -120,7 +127,7 @@ class StageHistory(_ManifestModel):
 
 
 class CaseManifest(_ManifestModel):
-    """Case manifest with geometry for newly imported CT volumes."""
+    """Case manifest v2 with CT geometry and preparation run history."""
 
     schema_version: Annotated[
         int, Field(ge=MANIFEST_SCHEMA_VERSION, le=MANIFEST_SCHEMA_VERSION)
@@ -128,11 +135,16 @@ class CaseManifest(_ManifestModel):
     case_id: _CaseID
     stages: dict[Stage, StageHistory]
 
-    @field_validator("schema_version", mode="before")
+    @model_validator(mode="before")
     @classmethod
-    def _migrate_v1(cls, version: object) -> object:
-        # Version 1 already contains profiles and input hashes. Legacy runs
-        # have no geometry snapshot, so their NIfTI headers remain the source.
-        if type(version) is int and version == 1:
-            return MANIFEST_SCHEMA_VERSION
-        return version
+    def _migrate_v1(cls, data: object) -> object:
+        if (
+            isinstance(data, dict)
+            and type(data.get("schema_version")) is int
+            and data["schema_version"] == 1
+        ):
+            stages = data.get("stages")
+            if isinstance(stages, dict) and "00_preparation" in stages:
+                raise ValueError("preparation runs require schema version 2")
+            return {**data, "schema_version": MANIFEST_SCHEMA_VERSION}
+        return data

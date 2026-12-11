@@ -233,7 +233,7 @@
     }
   },
   "additionalProperties": false,
-  "description": "Case manifest with geometry for newly imported CT volumes.",
+  "description": "Case manifest v2 with CT geometry and preparation run history.",
   "properties": {
     "schema_version": {
       "maximum": 2,
@@ -253,6 +253,7 @@
       "propertyNames": {
         "enum": [
           "00_input",
+          "00_preparation",
           "01_segmentation",
           "02_edits",
           "03_effective",
