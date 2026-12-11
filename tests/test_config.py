@@ -20,10 +20,15 @@ def test_repository_configs_load() -> None:
     structures = load_structures_config(_STRUCTURES)
     pipeline = load_pipeline_config(_PIPELINE)
 
-    assert {structure.label_id for structure in structures.structures.values()} == {
-        1,
-        20,
-    }
+    assert structures.structures["aorta"].label_id == 1
+    assert structures.structures["small_bowel"].label_id == 20
+    assert structures.structures["ivc"].sources["totalseg"] == "inferior_vena_cava"
+    assert structures.structures["ivc"].role == "forbidden"
+    assert structures.structures["bladder"].sources["totalseg"] == "urinary_bladder"
+    assert all(
+        entry.color is not None and entry.opacity is not None
+        for entry in structures.structures.values()
+    )
     assert pipeline.default_profile == "standard"
     assert pipeline.profiles.debug.fast
     assert pipeline.profiles.cpu.device == "cpu"

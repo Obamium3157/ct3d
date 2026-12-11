@@ -20,7 +20,13 @@ Python 3.11 в lock-файле соответствуют этим двум пл
 репозитория. Относительные пути отсчитываются от корня репозитория.
 
 Выберите `cuda` для NVIDIA с драйвером, совместимым с CUDA 12.8, или `cpu` для
-сборки без CUDA. Для смены сборки повторите команду с нужным аргументом.
+сборки без CUDA. Из корня репозитория выполните команды для вашей оболочки.
+
+```powershell
+$env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.venv-seg'
+$env:TOTALSEG_HOME_DIR = Join-Path $PWD '.totalseg-cache'
+uv sync --project segmentation --locked --extra cuda
+```
 
 ```bash
 bash scripts/install-segmentation.sh cuda
@@ -42,11 +48,37 @@ bash scripts/download-segmentation-weights.sh total_fast
 Панель CT3D Planner по умолчанию использует `.venv-seg` и `.totalseg-cache`
 из корня репозитория.
 
-## Проверочный запуск
+При отсутствии нужного набора весов процесс завершится с ошибкой и укажет ID
+набора в логе.
 
-Возьмите [`example_ct_sm.nii.gz`](../THIRD_PARTY.md) из открытых тестов
-TotalSegmentator. SHA-256 файла `e50c00b2914e2cac0aaee8e7f3b5f57d44d9f21bfd5c0577271c54c0cb49e9fb`.
-Передайте путь к скачанному объёму. Входной файл храните вне Git.
+## Запуск из ядра
+
+Откройте импортированный кейс из Python-окружения ядра. В примере
+`case_id` — псевдоним уже импортированного кейса.
+
+```python
+from ct3d.core.case import CaseDirectory
+from ct3d.pipeline import prepare_working_volume
+from ct3d.segmentation import TotalSegmentator
+
+case = CaseDirectory(case_id)
+prepare_working_volume(case, profile="debug")
+result_dir = TotalSegmentator(case, profile="debug").segment_case(["aorta"])
+```
+
+В `result_dir` находятся `auto_labels.nii.gz`, `labels.json` и
+`provenance.json`. Фактическое устройство записывается в параметр `device`
+в provenance. stderr попыток и причины ошибок остаются в `logs/totalseg-*.log`
+внутри кейса. По умолчанию одна попытка ограничена 3600 секундами. Измените
+`timeout_seconds` нужного профиля в `configs/pipeline.yaml` при необходимости.
+
+Для проверки автоматического перехода на CPU задайте `CUDA_VISIBLE_DEVICES=-1`
+в окружении ядра и передайте `force=True` в `segment_case`, чтобы выполнить
+новый расчёт вместо чтения кэша. Профиль `cpu` выбирает CPU сразу.
+`debug` использует быструю модель 3 мм. `standard` и `cpu` используют модель
+1,5 мм с разбиением объёма и ROI по выбранным структурам.
+
+## Проверочный запуск
 
 ```bash
 bash scripts/check-segmentation.sh /path/to/example_ct_sm.nii.gz

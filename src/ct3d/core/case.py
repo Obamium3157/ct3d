@@ -78,6 +78,24 @@ class CaseDirectory:
         with self._locked():
             return self._load_manifest()
 
+    def select_stage_run(self, stage: Stage, run_id: str) -> Path:
+        """Select an existing complete run. Raise ValueError for an unknown run."""
+        with self._locked():
+            manifest = self._load_manifest()
+            history = manifest.stages.get(stage)
+            if history is None:
+                raise ValueError(f"unknown run for stage {stage}")
+            run = next((run for run in history.runs if run.run_id == run_id), None)
+            if run is None:
+                raise ValueError(f"unknown run for stage {stage}")
+            directory = self.path / stage / run.run_id
+            if not all((directory / output).is_file() for output in run.outputs):
+                raise FileNotFoundError(f"incomplete run for stage {stage}")
+            if history.current != run.run_id:
+                history.current = run.run_id
+                self._save_manifest(manifest)
+            return directory
+
     def run_stage(
         self,
         stage: Stage,
