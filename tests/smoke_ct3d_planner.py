@@ -11,7 +11,7 @@ import SimpleITK as sitk
 import slicer
 from pydicom.dataset import FileDataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
-from qt import Qt
+from qt import QApplication, Qt, QTimer
 from vtk import vtkMatrix4x4, vtkPolyData
 from vtk.util.numpy_support import numpy_to_vtk
 
@@ -53,6 +53,17 @@ def wait_for_import(widget) -> None:
         sleep(0.01)
     assert widget.dicom_button.enabled
     assert widget.nifti_button.enabled
+
+
+def choose_edit_version(widget, version: str) -> None:
+    def select() -> None:
+        dialog = QApplication.activeModalWidget()
+        dialog.setTextValue(version)
+        dialog.accept()
+
+    QTimer.singleShot(0, select)
+    widget.load_edits_button.click()
+    wait_for_import(widget)
 
 
 def check_import(
@@ -101,7 +112,9 @@ def check_import(
 
 
 def check_segmentation(widget, directory: Path, image: sitk.Image) -> None:
+    from ct3d.core.case import CaseDirectory
     from ct3d.core.config import load_structures_config
+    from ct3d.pipeline import edit_versions
 
     ct = widget.volume_selector.currentNode()
     scene = slicer.mrmlScene
@@ -117,7 +130,8 @@ def check_segmentation(widget, directory: Path, image: sitk.Image) -> None:
     mask.CopyInformation(image)
     # SimpleITK's ROI size and offset are (x, y, z).
     cropped = sitk.RegionOfInterest(mask, (4, 2, 1), (1, 1, 1))
-    path = directory / "auto_labels.nii.gz"
+    case = CaseDirectory(root=directory)
+    path = case.path / "01_segmentation" / "auto_labels.nii.gz"
     sitk.WriteImage(cropped, str(path))
     layout = slicer.app.layoutManager()
     layout.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutOneUpRedSliceView)
@@ -276,6 +290,58 @@ def check_segmentation(widget, directory: Path, image: sitk.Image) -> None:
     np.testing.assert_allclose(
         mesh.GetCenter(), (ijk_to_ras @ [1.5, 1.5, 1, 1])[:3], atol=0.1
     )
+
+    auto_bytes = path.read_bytes()
+    with patch("slicer.util.errorDisplay") as error:
+        assert widget.save_edits_button.enabled
+        added = updated.GetSegmentation().AddEmptySegment("extra", "small_bowel")
+        slicer.util.updateSegmentBinaryLabelmapFromArray(
+            (pixels == 1).astype(np.uint8), updated, added, ct
+        )
+        widget.save_edits_button.click()
+        wait_for_import(widget)
+        error.assert_called_once()
+        assert "перекрытие" in error.call_args.args[0]
+        assert not edit_versions(path)
+        error.reset_mock()
+        slicer.util.updateSegmentBinaryLabelmapFromArray(
+            (pixels == 20).astype(np.uint8), updated, added, ct
+        )
+        widget.save_edits_button.click()
+        wait_for_import(widget)
+        error.assert_not_called()
+        (first,) = edit_versions(path)
+        assert first.match("02_edits/*/edits.nrrd")
+
+        updated.GetSegmentation().RemoveSegment("1")
+        updated.GetSegmentation().RemoveSegment(added)
+        widget.save_edits_button.click()
+        wait_for_import(widget)
+        error.assert_not_called()
+        assert len(edit_versions(path)) == 2
+        with patch("qt.QFileDialog") as dialog:
+            dialog.getOpenFileName.return_value = str(path)
+            widget.segmentation_button.click()
+            wait_for_import(widget)
+        error.assert_not_called()
+        reopened = widget.logic.getParameterNode().segmentation
+        assert reopened != updated
+        assert reopened.GetSegmentation().GetNumberOfSegments() == 1
+        choose_edit_version(widget, "Версия 2")
+        error.assert_not_called()
+        empty = widget.logic.getParameterNode().segmentation
+        assert empty.GetSegmentation().GetNumberOfSegments() == 0
+        choose_edit_version(widget, "Версия 1")
+        error.assert_not_called()
+    restored_edits = widget.logic.getParameterNode().segmentation
+    assert restored_edits != updated
+    assert restored_edits.GetParentTransformNode() is not None
+    for label in (1, 20):
+        np.testing.assert_array_equal(
+            slicer.util.arrayFromSegmentBinaryLabelmap(restored_edits, str(label), ct),
+            pixels == label,
+        )
+    assert path.read_bytes() == auto_bytes
 
 
 def run() -> None:

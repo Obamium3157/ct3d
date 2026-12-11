@@ -1,17 +1,32 @@
 """File-based preparation of case artifacts."""
 
+from concurrent.futures import CancelledError
 from pathlib import Path
+from threading import Event
 from typing import Literal
 
+import numpy as np
 import SimpleITK as sitk
+from numpy.typing import NDArray
 from pydantic import JsonValue
 
 from ct3d.core.case import CaseDirectory
-from ct3d.core.config import PipelineConfig, SegmentationProfile, load_pipeline_config
-from ct3d.core.models import Volume, VolumeMetadata
+from ct3d.core.config import (
+    ComposeConfig,
+    PipelineConfig,
+    SegmentationProfile,
+    StructuresConfig,
+    load_pipeline_config,
+)
+from ct3d.core.grid import Grid
+from ct3d.core.models import LabelMap, Volume, VolumeMetadata
 from ct3d.core.preparation import Roi, prepare_volume
+from ct3d.io.nifti_loader import load_nifti_labels
+from ct3d.postprocess.merge import UNCHANGED, compose
 
 _VOLUME_FILE = "volume.nii.gz"
+_EDITS_FILE = "edits.nrrd"
+_EDITS_VERSION = "1"
 
 
 def prepare_working_volume(
@@ -63,3 +78,119 @@ def prepare_working_volume(
         profile=profile,
         force=force,
     )
+
+
+def segmentation_case_path(auto_path: Path) -> Path | None:
+    """Find the existing case containing an automatic label map, if any."""
+    path = auto_path.resolve()
+    if path.name != "auto_labels.nii.gz":
+        return None
+    for folder in path.parents[:2]:
+        if (
+            folder.name == "01_segmentation"
+            and (folder.parent / "manifest.json").is_file()
+        ):
+            return folder.parent
+    return None
+
+
+def _edit_case(auto_path: Path) -> CaseDirectory:
+    directory = segmentation_case_path(auto_path)
+    if directory is None:
+        raise ValueError("Откройте auto_labels.nii.gz из 01_segmentation кейса CT3D.")
+    return CaseDirectory(directory.name, root=directory.parent)
+
+
+def edit_versions(auto_path: Path) -> tuple[Path, ...]:
+    """Return the case's published NRRD edit versions in save order."""
+    case = _edit_case(auto_path)
+    history = case.read_manifest().stages.get("02_edits")
+    if history is None:
+        return ()
+    return tuple(
+        case.path / "02_edits" / run.run_id / _EDITS_FILE
+        for run in history.runs
+        if run.version == _EDITS_VERSION and _EDITS_FILE in run.outputs
+    )
+
+
+def save_case_edits(
+    auto_path: Path,
+    modified: NDArray[np.int16],
+    grid: Grid,
+    structures: StructuresConfig,
+    *,
+    cancelled: Event | None = None,
+) -> Path:
+    """Save a new NRRD edit layer for a CT grid in LPS mm, indexed (z, y, x).
+
+    The input is the full edited map with project IDs and background 0.
+    Raises ValueError for invalid inputs and CancelledError on cancellation.
+    """
+    case = _edit_case(auto_path)
+    names = {structure.label_id for structure in structures.structures.values()}
+    if modified.shape != grid.size or modified.dtype != np.int16:
+        raise ValueError("Ожидается карта меток int16 на сетке выбранной КТ.")
+
+    def check_cancelled() -> None:
+        if cancelled is not None and cancelled.is_set():
+            raise CancelledError
+
+    def write_edits(workspace: Path) -> Grid:
+        check_cancelled()
+        auto = load_nifti_labels(auto_path, structures, reference_grid=grid)
+        changes = np.empty_like(modified)
+        # SimpleITK's NumPy view and the edited map both use (z, y, x).
+        for source, target, delta in zip(
+            sitk.GetArrayViewFromImage(auto.image), modified, changes, strict=True
+        ):
+            check_cancelled()
+            if set(np.unique(target)) - names - {0}:
+                raise ValueError("Правки содержат неизвестные метки.")
+            delta.fill(UNCHANGED)
+            np.copyto(delta, target, where=source != target)
+        image = sitk.GetImageFromArray(changes)
+        # SimpleITK's generated CopyInformation binding has no type annotations.
+        image.CopyInformation(auto.image)  # type: ignore[no-untyped-call]
+        sitk.WriteImage(
+            image, str(workspace / _EDITS_FILE), True, imageIO="NrrdImageIO"
+        )
+        check_cancelled()
+        return auto.grid
+
+    return (
+        case.run_stage(
+            "02_edits",
+            write_edits,
+            version=_EDITS_VERSION,
+            inputs={"auto_labels": auto_path},
+            parameters={},
+            force=True,
+        )
+        / _EDITS_FILE
+    )
+
+
+def load_case_edits(
+    auto_path: Path,
+    grid: Grid,
+    structures: StructuresConfig,
+    config: ComposeConfig,
+    version: Path,
+) -> LabelMap:
+    """Apply a published NRRD version to automatic labels on the CT grid in LPS mm.
+
+    Raises ValueError for invalid data or a version outside this case.
+    """
+    if version not in edit_versions(auto_path):
+        raise ValueError("Выберите опубликованную версию правок этого кейса.")
+    try:
+        image = sitk.ReadImage(str(version), imageIO="NrrdImageIO")
+        names = {style.label_id: name for name, style in structures.structures.items()}
+        edits = LabelMap(image, names)
+        if sitk.GetArrayViewFromImage(image).dtype != np.int16:
+            raise ValueError("Ожидается NRRD правок с метками int16.")
+    except RuntimeError:
+        raise ValueError("Не удалось прочитать NRRD правок.") from None
+    auto = load_nifti_labels(auto_path, structures, reference_grid=grid)
+    return compose(auto, edits, config)

@@ -1,8 +1,9 @@
 """3D Slicer interface for the CT3D research toolkit."""
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING
 
 import qt
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 _PIPELINE_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "pipeline.yaml"
 _STRUCTURES_CONFIG = _PIPELINE_CONFIG.with_name("structures.yaml")
 _DISCLAIMER = "Исследовательский и учебный инструмент. Не медицинское изделие."
+_AUTO_SOURCE = "CT3D.AutoLabelsPath"
 
 
 @dataclass
@@ -30,6 +32,11 @@ class _PreparedSegmentation:
     grid: "Grid"
     segmentation: slicer.vtkSegmentation
     opacities: dict[str, float]
+    auto_source: Path | None
+
+
+_SegmentInfo = tuple[str, str, int]
+_Layer = tuple[slicer.vtkOrientedImageData, list[_SegmentInfo]]
 
 
 def _ijk_to_ras(grid: "Grid") -> vtkMatrix4x4:
@@ -120,19 +127,33 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
         return Grid((z, y, x), (sz, sy, sx), (ox, oy, oz), axes / spacing)
 
     @staticmethod
-    def prepare_segmentation(path: str, grid: "Grid") -> _PreparedSegmentation:
+    def prepare_segmentation(
+        path: str, grid: "Grid", version: Path | None = None
+    ) -> _PreparedSegmentation:
         """Build surfaces in local RAS mm on a worker without accessing MRML."""
         import SimpleITK as sitk
         from vtk.util.numpy_support import numpy_to_vtk
 
-        from ct3d.core.config import ConfigError, load_structures_config
+        from ct3d.core.config import (
+            ConfigError,
+            load_pipeline_config,
+            load_structures_config,
+        )
         from ct3d.io.nifti_loader import load_nifti_labels
+        from ct3d.pipeline import load_case_edits, segmentation_case_path
 
         try:
             structures = load_structures_config(_STRUCTURES_CONFIG)
         except ConfigError:
             raise ValueError("Проверьте справочник configs/structures.yaml.") from None
-        labels = load_nifti_labels(path, structures, reference_grid=grid)
+        source = Path(path).resolve()
+        if version is None:
+            labels = load_nifti_labels(source, structures, reference_grid=grid)
+        else:
+            config = load_pipeline_config(_PIPELINE_CONFIG)
+            labels = load_case_edits(
+                source, grid, structures, config.postprocess.compose, version
+            )
 
         shared = slicer.vtkOrientedImageData()
         # VTK dimensions are (x, y, z). Flatten the (z, y, x) view with x fastest.
@@ -161,9 +182,83 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
             if not segmentation.AddSegment(segment, segment_id):
                 raise RuntimeError("Не удалось создать сегменты в 3D Slicer.")
         surface = slicer.vtkSegmentationConverter.GetClosedSurfaceRepresentationName()
-        if not segmentation.CreateRepresentation(surface):
+        if labels.names and not segmentation.CreateRepresentation(surface):
             raise RuntimeError("Не удалось построить 3D-поверхности сегментов.")
-        return _PreparedSegmentation(grid, segmentation, opacities)
+        auto_source = source if segmentation_case_path(source) is not None else None
+        return _PreparedSegmentation(grid, segmentation, opacities, auto_source)
+
+    @staticmethod
+    def snapshot_layers(node: slicer.vtkMRMLSegmentationNode) -> list[_Layer]:
+        """Copy each shared binary labelmap layer once on the scene thread."""
+        segmentation = node.GetSegmentation()
+        representation = (
+            slicer.vtkSegmentationConverter.GetBinaryLabelmapRepresentationName()
+        )
+        layers = {}
+        for index in range(segmentation.GetNumberOfSegments()):
+            segment_id = segmentation.GetNthSegmentID(index)
+            segment = segmentation.GetSegment(segment_id)
+            image = segment.GetRepresentation(representation)
+            if image is None or image.GetPointData().GetScalars() is None:
+                continue
+            key = image.GetAddressAsString("")
+            if key not in layers:
+                copy = slicer.vtkOrientedImageData()
+                copy.DeepCopy(image)
+                layers[key] = (copy, [])
+            layers[key][1].append(
+                (segment_id, segment.GetName(), segment.GetLabelValue())
+            )
+        return list(layers.values())
+
+    @staticmethod
+    def save_edits(
+        path: Path, grid: "Grid", layers: list[_Layer], cancelled: Event
+    ) -> Path:
+        """Project detached binary layers onto the local CT grid and save them."""
+        from vtk.util.numpy_support import vtk_to_numpy
+
+        from ct3d.core.config import load_structures_config
+        from ct3d.pipeline import save_case_edits
+        from ct3d.postprocess.merge import merge_edit_layers
+
+        structures = load_structures_config(_STRUCTURES_CONFIG)
+        ids = {
+            str(style.label_id): style.label_id
+            for style in structures.structures.values()
+        }
+        by_name = {
+            name: style.label_id for name, style in structures.structures.items()
+        }
+        reference = slicer.vtkOrientedImageData()
+        reference.SetDimensions(*grid.size[::-1])
+        reference.SetGeometryFromImageToWorldMatrix(_ijk_to_ras(grid))
+        resample = slicer.vtkOrientedImageDataResample
+
+        def aligned_layers():
+            for layer, segments in layers:
+                if cancelled.is_set():
+                    raise CancelledError
+                image = slicer.vtkOrientedImageData()
+                if not resample.ResampleOrientedImageToReferenceOrientedImage(
+                    layer, reference, image, False, False
+                ):
+                    raise ValueError("Не удалось перенести правки на сетку КТ.")
+                # VTK scalar order matches the flattened (z, y, x) label map.
+                pixels = vtk_to_numpy(image.GetPointData().GetScalars()).reshape(
+                    grid.size
+                )
+                yield (
+                    pixels,
+                    [
+                        (ids.get(segment_id, by_name.get(name)), value)
+                        for segment_id, name, value in segments
+                    ],
+                )
+
+        modified = merge_edit_layers(grid, aligned_layers())
+        layers.clear()
+        return save_case_edits(path, modified, grid, structures, cancelled=cancelled)
 
     @staticmethod
     def add_segmentation(
@@ -173,6 +268,8 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
         scene = slicer.mrmlScene
         node = scene.CreateNodeByClass("vtkMRMLSegmentationNode")
         node.SetName(scene.GenerateUniqueName("Сегментация КТ"))
+        if prepared.auto_source is not None:
+            node.SetAttribute(_AUTO_SOURCE, str(prepared.auto_source))
         node.SetAndObserveSegmentation(prepared.segmentation)
         scene.AddNode(node)
         node.SetAndObserveTransformNodeID(volume.GetTransformNodeID())
@@ -202,8 +299,12 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._parameters: CT3DPlannerParameters | None = None
         self._gui_tag: int | None = None
         self._parameter_observer: int | None = None
-        self._import: Future[Volume] | Future[_PreparedSegmentation] | None = None
+        self._import: (
+            Future[Volume] | Future[_PreparedSegmentation] | Future[Path] | None
+        ) = None
         self._reference_volume: slicer.vtkMRMLScalarVolumeNode | None = None
+        self._save_cancel: Event | None = None
+        self._loading_edits = False
         self._import_cancelled = False
         super().__init__(parent)
 
@@ -228,6 +329,12 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         form.addRow(self.dicom_button)
         form.addRow(self.nifti_button)
         form.addRow(self.segmentation_button)
+        self.save_edits_button = qt.QPushButton("Сохранить правки")
+        self.save_edits_button.clicked.connect(self._save_edits)
+        self.load_edits_button = qt.QPushButton("Загрузить версию правок…")
+        self.load_edits_button.clicked.connect(self._choose_edits)
+        form.addRow(self.save_edits_button, self.load_edits_button)
+        self._update_edits_buttons(None)
 
         self.import_progress = qt.QProgressBar()
         self.import_progress.setRange(0, 0)
@@ -312,9 +419,22 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     node = segmentation
         self.segments_table.setSegmentationNode(node)
         self.segments_table.setVisible(node is not None)
+        self._update_edits_buttons(node)
+
+    def _update_edits_buttons(
+        self, node: slicer.vtkMRMLSegmentationNode | None
+    ) -> None:
+        enabled = (
+            self._import is None
+            and node is not None
+            and bool(node.GetAttribute(_AUTO_SOURCE))
+        )
+        self.save_edits_button.enabled = enabled
+        self.load_edits_button.enabled = enabled
 
     def cleanup(self) -> None:
         """Release parameter bindings, import resources and scene observers."""
+        self._cancel_import()
         self._import_timer.stop()
         self._import_executor.shutdown(wait=False, cancel_futures=True)
         self._import = None
@@ -382,6 +502,14 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         volume = self.volume_selector.currentNode()
         if not path or not self.segmentation_button.enabled or volume is None:
             return
+        self._start_segmentation(path, volume)
+
+    def _start_segmentation(
+        self,
+        path: str,
+        volume: slicer.vtkMRMLScalarVolumeNode,
+        version: Path | None = None,
+    ) -> None:
         try:
             grid = self.logic.ct_grid(volume)
         except ImportError:
@@ -393,15 +521,76 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             slicer.util.errorDisplay("У выбранной КТ некорректная геометрия.")
             return
         self._reference_volume = volume
+        self._loading_edits = version is not None
         self._import = self._import_executor.submit(
-            self.logic.prepare_segmentation, path, grid
+            self.logic.prepare_segmentation, path, grid, version
         )
         self._show_import_progress()
+
+    def _save_edits(self) -> None:
+        if self._parameters is None or not self.save_edits_button.enabled:
+            return
+        node, volume = self._parameters.segmentation, self._parameters.volume
+        if node.GetTransformNodeID() != volume.GetTransformNodeID():
+            slicer.util.errorDisplay(
+                "КТ и сегментация должны иметь общее преобразование."
+            )
+            return
+        try:
+            grid = self.logic.ct_grid(volume)
+            layers = self.logic.snapshot_layers(node)
+        except (ValueError, RuntimeError):
+            slicer.util.errorDisplay(
+                "Не удалось получить правки на сетке выбранной КТ."
+            )
+            return
+        self._save_cancel = Event()
+        self._import = self._import_executor.submit(
+            self.logic.save_edits,
+            Path(node.GetAttribute(_AUTO_SOURCE)),
+            grid,
+            layers,
+            self._save_cancel,
+        )
+        self._show_import_progress()
+
+    def _choose_edits(self) -> None:
+        if self._parameters is None or not self.load_edits_button.enabled:
+            return
+        from ct3d.pipeline import edit_versions
+
+        node, volume = self._parameters.segmentation, self._parameters.volume
+        source = node.GetAttribute(_AUTO_SOURCE)
+        try:
+            versions = edit_versions(Path(source))
+        except (ValueError, OSError):
+            slicer.util.errorDisplay("Не удалось прочитать историю правок кейса.")
+            return
+        if not versions:
+            slicer.util.showStatusMessage("У кейса пока нет сохранённых правок.", 5000)
+            return
+        choices = [f"Версия {index}" for index in range(1, len(versions) + 1)]
+        dialog = qt.QInputDialog(self.parent)
+        dialog.setWindowTitle("Загрузить версию правок")
+        dialog.setLabelText("Выберите версию. Текущие правки в сцене будут заменены.")
+        dialog.setComboBoxItems(choices)
+        dialog.setComboBoxEditable(False)
+        dialog.setTextValue(choices[-1])
+        if dialog.exec_():
+            self._start_segmentation(
+                source, volume, versions[choices.index(dialog.textValue())]
+            )
 
     def _show_import_progress(self) -> None:
         self._import_cancelled = False
         self.dicom_button.enabled = self.nifti_button.enabled = False
         self._update_button()
+        self._update_segmentation_controls()
+        self.cancel_import_button.text = (
+            "Отменить сохранение"
+            if self._save_cancel is not None
+            else "Отменить импорт"
+        )
         self.import_progress.show()
         self.cancel_import_button.show()
         self._import_timer.start()
@@ -409,6 +598,8 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def _cancel_import(self) -> None:
         if self._import is not None:
             self._import_cancelled = True
+            if self._save_cancel is not None:
+                self._save_cancel.set()
             self._import.cancel()
             self.cancel_import_button.hide()
 
@@ -420,24 +611,45 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._import = None
         reference = self._reference_volume
         self._reference_volume = None
+        saving = self._save_cancel is not None
+        self._save_cancel = None
+        loading_edits = self._loading_edits
+        self._loading_edits = False
         self.import_progress.hide()
         self.cancel_import_button.hide()
         self.dicom_button.enabled = self.nifti_button.enabled = True
         self._update_button()
-        if self._import_cancelled:
+        self._update_segmentation_controls()
+        if self._import_cancelled and not saving:
             return
         try:
             result = future.result()
+            if isinstance(result, Path):
+                slicer.util.showStatusMessage(
+                    "Версия правок сохранена в 02_edits.", 5000
+                )
+                return
             if isinstance(result, _PreparedSegmentation):
                 self._finish_segmentation(result, reference)
                 return
             volume = self.logic.add_ct_volume(result)
+        except CancelledError:
+            return
         except ImportError:
             slicer.util.errorDisplay(
                 "Установите ct3d и его зависимости в Python 3D Slicer."
             )
             return
         except (ValueError, RuntimeError, OSError) as exc:
+            if saving or loading_edits:
+                action = "сохранить" if saving else "загрузить"
+                message = (
+                    str(exc)
+                    if isinstance(exc, ValueError)
+                    else "Проверьте файлы кейса."
+                )
+                slicer.util.errorDisplay(f"Не удалось {action} правки. {message}")
+                return
             if reference is not None:
                 from ct3d.io.nifti_loader import NiftiReadError
 
