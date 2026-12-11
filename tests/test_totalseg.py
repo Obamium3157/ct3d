@@ -32,7 +32,9 @@ parser.add_argument("--force_split", action="store_true")
 parser.add_argument("--roi_subset", nargs="+")
 parser.add_argument("--device", choices=["gpu", "cpu"], required=True)
 args = parser.parse_args()
-assert args.structures in (["small_bowel"], ["inferior_vena_cava"])
+assert args.structures in (
+    ["small_bowel"], ["inferior_vena_cava"], ["aorta", "small_bowel"]
+)
 assert args.fast != args.force_split
 assert args.roi_subset == (None if args.fast else args.structures)
 scenario = os.environ.get("CT3D_TEST_WORKER")
@@ -61,7 +63,7 @@ Path(args.report).write_text(json.dumps({
     "totalsegmentator_version": "2.18.0",
     "device": "cpu" if scenario == "no_gpu" else args.device,
     "classes": {
-        "77": args.structures[0],
+        "77": args.structures[-1],
         "88": "aorta",
         "219": "unmapped_class",
         "220": "unmapped_class_absent_from_mask",
@@ -130,6 +132,11 @@ def test_segment_case(
         (output / "provenance.json").read_bytes()
     )
     assert provenance.profile == profile
+    assert provenance.model_version == "2.18.0"
+    assert provenance.weights_version == "test-weights"
+    assert provenance.parameters["settings"] == getattr(
+        load_pipeline_config().profiles, profile
+    ).model_dump(mode="json")
     assert provenance.parameters["device"] == device
     assert provenance.parameters["unknown_model_label_ids"] == [219, 222]
     assert provenance.peak_memory_bytes == 4096
@@ -143,6 +150,61 @@ def test_segment_case(
     assert "WARNING Skipping unknown model label IDs: [219, 222]" in contents
     if scenario == "oom":
         assert "Retrying on CPU" in contents
+
+
+def test_segmentation_publishes_one_mask_per_immutable_run(
+    case: CaseDirectory, worker: Path
+) -> None:
+    prepare_working_volume(case, profile="cpu")
+    backend = TotalSegmentator(case, python=worker, profile="cpu")
+
+    original = backend.segment_case(["aorta", "small_bowel"])
+    outputs = ["auto_labels.nii.gz", "labels.json", "provenance.json"]
+    assert sorted(path.name for path in original.iterdir()) == outputs
+    mask = sitk.ReadImage(str(original / "auto_labels.nii.gz"))
+    assert mask.GetPixelID() == sitk.sitkInt16
+    assert [mask[x, 0, 0] for x in range(3)] == [20, 1, 0]
+    assert json.loads((original / "labels.json").read_bytes()) == {
+        "schema_version": 1,
+        "names": {"1": "aorta", "20": "small_bowel"},
+    }
+    original_bytes = {name: (original / name).read_bytes() for name in outputs}
+
+    rerun = backend.segment_case(["small_bowel", "aorta"], force=True)
+
+    assert rerun != original
+    assert sorted(path.name for path in rerun.iterdir()) == outputs
+    assert all(
+        (original / name).read_bytes() == data for name, data in original_bytes.items()
+    )
+    history = case.read_manifest().stages["01_segmentation"]
+    assert history.current == rerun.name
+    assert [run.run_id for run in history.runs] == [original.name, rerun.name]
+    assert all(run.outputs == outputs for run in history.runs)
+
+
+def test_invalid_saved_mask_keeps_previous_run(
+    case: CaseDirectory, worker: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare_working_volume(case, profile="cpu")
+    backend = TotalSegmentator(case, python=worker, profile="cpu")
+    original = backend.segment_case(["small_bowel"])
+    write_image = sitk.WriteImage
+
+    def write_shifted(image: sitk.Image, path: str) -> None:
+        shifted = sitk.Image(image)
+        shifted.SetOrigin((0.0, 0.0, 0.0))
+        write_image(shifted, path)
+
+    monkeypatch.setattr(sitk, "WriteImage", write_shifted)
+    with pytest.raises(
+        SegmentationError, match="auto_labels.nii.gz changed pixel type or grid"
+    ):
+        backend.segment_case(["small_bowel"], force=True)
+
+    history = case.read_manifest().stages["01_segmentation"]
+    assert history.current == original.name
+    assert list(original.parent.iterdir()) == [original]
 
 
 def test_segment_uses_project_name_and_id(case: CaseDirectory, worker: Path) -> None:

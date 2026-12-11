@@ -116,7 +116,8 @@ class TotalSegmentator:
         """Publish the current prepared CT's segmentation and provenance.
 
         Returns the directory of a cached or new run. Raises SegmentationError
-        when the prepared CT is missing, the profile differs, or inference fails.
+        when the prepared CT is missing, the profile differs, or inference or
+        mask serialization fails.
         """
         history = self._case.read_manifest().stages.get("00_preparation")
         if history is None:
@@ -140,7 +141,7 @@ class TotalSegmentator:
 
         def write_result(workspace: Path) -> Grid:
             result = self._segment_file(source, mapping, known_sources)
-            sitk.WriteImage(result.labels.image, str(workspace / "auto_labels.nii.gz"))
+            grid = self._write_labels(result.labels, workspace / "auto_labels.nii.gz")
             (workspace / "labels.json").write_text(
                 json.dumps({"schema_version": 1, "names": result.labels.names}),
                 encoding="utf-8",
@@ -148,17 +149,40 @@ class TotalSegmentator:
             (workspace / "provenance.json").write_text(
                 result.provenance.model_dump_json(indent=2), encoding="utf-8"
             )
-            return result.labels.grid
+            return grid
 
         return self._case.run_stage(
             "01_segmentation",
             write_result,
-            version="2",
+            version="3",
             inputs={"volume": source},
             parameters=parameters,
             profile=self._profile,
             force=force,
         )
+
+    @staticmethod
+    def _write_labels(labels: LabelMap, path: Path) -> Grid:
+        grid = labels.grid
+        reader_factory: Callable[[], _HeaderReader] = sitk.ImageFileReader
+        reader = reader_factory()
+        try:
+            sitk.WriteImage(labels.image, str(path))
+            reader.SetFileName(str(path))
+            # Check the persisted geometry without reading a second full mask.
+            reader.ReadImageInformation()
+            saved_grid = Grid.from_image(reader)
+        except (RuntimeError, ValueError):
+            raise SegmentationError(
+                "Cannot write or read back auto_labels.nii.gz"
+            ) from None
+        if reader.GetPixelID() != sitk.sitkInt16 or not grid.is_close(
+            saved_grid, position_atol_mm=1e-3, direction_atol=1e-5
+        ):
+            raise SegmentationError(
+                "Saved auto_labels.nii.gz changed pixel type or grid"
+            )
+        return grid
 
     def _mapping(self, structures: list[str]) -> dict[str, tuple[int, str]]:
         if not structures:
