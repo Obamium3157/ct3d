@@ -8,7 +8,7 @@ import SimpleITK as sitk
 
 from ct3d.core.cache import hash_inputs
 from ct3d.core.case import CaseDirectory
-from ct3d.core.config import load_pipeline_config
+from ct3d.core.config import load_pipeline_config, load_structures_config
 from ct3d.pipeline import prepare_working_volume
 from ct3d.segmentation import Provenance, SegmentationError, TotalSegmentator, totalseg
 
@@ -32,7 +32,7 @@ parser.add_argument("--force_split", action="store_true")
 parser.add_argument("--roi_subset", nargs="+")
 parser.add_argument("--device", choices=["gpu", "cpu"], required=True)
 args = parser.parse_args()
-assert args.structures == ["small_bowel"]
+assert args.structures in (["small_bowel"], ["inferior_vena_cava"])
 assert args.fast != args.force_split
 assert args.roi_subset == (None if args.fast else args.structures)
 scenario = os.environ.get("CT3D_TEST_WORKER")
@@ -53,13 +53,19 @@ mask.CopyInformation(source)
 mask[0, 0, 0] = 77
 mask[1, 0, 0] = 88
 mask[2, 0, 0] = 222
+mask[0, 1, 0] = 219
 if scenario == "bad_grid":
     mask.SetOrigin((0, 0, 0))
 sitk.WriteImage(mask, args.o)
 Path(args.report).write_text(json.dumps({
     "totalsegmentator_version": "2.18.0",
     "device": "cpu" if scenario == "no_gpu" else args.device,
-    "classes": {"77": "small_bowel", "88": "aorta"},
+    "classes": {
+        "77": args.structures[0],
+        "88": "aorta",
+        "219": "unmapped_class",
+        "220": "unmapped_class_absent_from_mask",
+    },
     "weights_version": "test-weights",
     "peak_memory_bytes": 4096,
 }))
@@ -115,7 +121,7 @@ def test_segment_case(
     source = sitk.ReadImage(str(prepared))
     assert result.IsSameImageGeometryAs(source)
     assert result[0, 0, 0] == 20
-    assert result[1, 0, 0] == result[2, 0, 0] == 0
+    assert result[1, 0, 0] == result[2, 0, 0] == result[0, 1, 0] == 0
     assert json.loads((output / "labels.json").read_text()) == {
         "schema_version": 1,
         "names": {"20": "small_bowel"},
@@ -125,6 +131,7 @@ def test_segment_case(
     )
     assert provenance.profile == profile
     assert provenance.parameters["device"] == device
+    assert provenance.parameters["unknown_model_label_ids"] == [219, 222]
     assert provenance.peak_memory_bytes == 4096
     assert provenance.input_sha256 == hash_inputs({"volume": prepared})["volume"]
     assert backend.segment_case(["small_bowel", "small_bowel"]) == output
@@ -133,9 +140,48 @@ def test_segment_case(
     assert [
         line for line in contents.splitlines() if line.startswith("worker stderr")
     ] == ["worker stderr on " + attempt for attempt in attempts]
-    assert "Skipping unknown model label IDs" in contents
+    assert "WARNING Skipping unknown model label IDs: [219, 222]" in contents
     if scenario == "oom":
         assert "Retrying on CPU" in contents
+
+
+def test_segment_uses_project_name_and_id(case: CaseDirectory, worker: Path) -> None:
+    volume = sitk.Image([5, 6, 7], sitk.sitkInt16)
+    backend = TotalSegmentator(case, python=worker, profile="cpu")
+
+    result = backend.segment(volume, ["ivc"])
+
+    assert result.labels.names == {2: "ivc"}
+    assert result.labels.image[0, 0, 0] == 2
+    assert result.provenance.parameters["model_structures"] == ["inferior_vena_cava"]
+
+
+def test_mapping_update_refreshes_cached_warnings(
+    case: CaseDirectory, worker: Path, tmp_path: Path
+) -> None:
+    prepare_working_volume(case, profile="debug")
+    previous = TotalSegmentator(case, python=worker, profile="debug").segment_case(
+        ["small_bowel"]
+    )
+    path = tmp_path / "structures.yaml"
+    path.write_text(
+        Path("configs/structures.yaml")
+        .read_text(encoding="utf-8")
+        .replace("totalseg: urinary_bladder", "totalseg: unmapped_class"),
+        encoding="utf-8",
+    )
+    backend = TotalSegmentator(
+        case, python=worker, profile="debug", ontology=load_structures_config(path)
+    )
+
+    updated = backend.segment_case(["small_bowel"])
+
+    assert updated != previous
+    for run, unknown in [(previous, [219, 222]), (updated, [222])]:
+        provenance = Provenance.model_validate_json(
+            (run / "provenance.json").read_bytes()
+        )
+        assert provenance.parameters["unknown_model_label_ids"] == unknown
 
 
 @pytest.mark.parametrize(

@@ -110,7 +110,7 @@ class TotalSegmentator:
             for key in image.GetMetaDataKeys():  # type: ignore[no-untyped-call]
                 image.EraseMetaData(key)  # type: ignore[no-untyped-call]
             sitk.WriteImage(image, str(path))
-            return self._segment_file(path, mapping)
+            return self._segment_file(path, mapping, self._known_source_labels())
 
     def segment_case(self, structures: list[str], *, force: bool = False) -> Path:
         """Publish the current prepared CT's segmentation and provenance.
@@ -128,16 +128,18 @@ class TotalSegmentator:
             )
         source = self._case.path / "00_preparation" / prepared.run_id / "volume.nii.gz"
         mapping = self._mapping(structures)
+        known_sources = self._known_source_labels()
         parameters: dict[str, JsonValue] = {
             "model_version": self.version,
             "settings": self._settings.model_dump(mode="json"),
             "structures": {
                 source: [label, name] for source, (label, name) in mapping.items()
             },
+            "known_model_structures": [*sorted(known_sources)],
         }
 
         def write_result(workspace: Path) -> Grid:
-            result = self._segment_file(source, mapping)
+            result = self._segment_file(source, mapping, known_sources)
             sitk.WriteImage(result.labels.image, str(workspace / "auto_labels.nii.gz"))
             (workspace / "labels.json").write_text(
                 json.dumps({"schema_version": 1, "names": result.labels.names}),
@@ -151,7 +153,7 @@ class TotalSegmentator:
         return self._case.run_stage(
             "01_segmentation",
             write_result,
-            version="1",
+            version="2",
             inputs={"volume": source},
             parameters=parameters,
             profile=self._profile,
@@ -176,8 +178,18 @@ class TotalSegmentator:
             mapping[source] = (structure.label_id, name)
         return mapping
 
+    def _known_source_labels(self) -> set[str]:
+        return {
+            structure.sources[self.name]
+            for structure in self._ontology.structures.values()
+            if self.name in structure.sources
+        }
+
     def _segment_file(
-        self, source: Path, mapping: dict[str, tuple[int, str]]
+        self,
+        source: Path,
+        mapping: dict[str, tuple[int, str]],
+        known_sources: set[str],
     ) -> SegmentationResult:
         started = monotonic()
         log_path = self._case.path / "logs" / f"totalseg-{uuid4().hex}.log"
@@ -226,8 +238,8 @@ class TotalSegmentator:
                         output = Path(attempt)
                         status = self._run(runner_args, device, output, log, logger)
                         if status != _CUDA_OUT_OF_MEMORY or device == "cpu":
-                            report, labels = self._read_result(
-                                status, output, reader, mapping, logger
+                            report, labels, unknown = self._read_result(
+                                status, output, reader, mapping, known_sources
                             )
                             break
                     logger.warning(
@@ -238,6 +250,8 @@ class TotalSegmentator:
                     device = "cpu"
                 if device == "gpu" and report.device == "cpu":
                     logger.warning("No usable GPU. CPU inference may take longer.")
+                if unknown:
+                    logger.warning("Skipping unknown model label IDs: %s", unknown)
                 logger.info("Completed on %s", report.device)
             except (OSError, RuntimeError, ValueError) as error:
                 message = (
@@ -260,6 +274,7 @@ class TotalSegmentator:
                 parameters={
                     "structures": [name for _, name in mapping.values()],
                     "model_structures": list(mapping),
+                    "unknown_model_label_ids": [*unknown],
                     "task": "total",
                     "settings": self._settings.model_dump(mode="json"),
                     "device": report.device,
@@ -319,8 +334,8 @@ class TotalSegmentator:
         workspace: Path,
         reader: _HeaderReader,
         mapping: dict[str, tuple[int, str]],
-        logger: logging.Logger,
-    ) -> tuple[_RunReport, LabelMap]:
+        known_sources: set[str],
+    ) -> tuple[_RunReport, LabelMap, list[int]]:
         if status:
             raise SegmentationError(f"TotalSegmentator exited with code {status}")
         try:
@@ -354,17 +369,21 @@ class TotalSegmentator:
         # SimpleITK exposes voxels in (z, y, x), with the same axis order on write.
         voxels = sitk.GetArrayViewFromImage(mask)
         lut = np.zeros(256, dtype=np.int16)
-        unknown = set(np.unique(voxels)) - classes.keys() - {0}
-        if unknown:
-            logger.warning("Skipping unknown model label IDs: %s", sorted(unknown))
+        unknown = []
+        for value in np.unique(voxels):
+            label = int(value)
+            if label != 0 and classes.get(label) not in known_sources:
+                unknown.append(label)
         for label, name in classes.items():
             if name in mapping:
                 lut[label] = mapping[name][0]
         result = sitk.GetImageFromArray(lut[voxels])
         # SimpleITK's generated stub does not type CopyInformation.
         result.CopyInformation(mask)  # type: ignore[no-untyped-call]
-        return report, LabelMap(
-            result, {label: name for label, name in mapping.values()}
+        return (
+            report,
+            LabelMap(result, {label: name for label, name in mapping.values()}),
+            unknown,
         )
 
 
