@@ -86,6 +86,22 @@ report_dir = case.run_stage(
 читающих файлы, передайте пути во входах по логическим именам, например
 `inputs={"volume": volume_path}`. См. [контракт хранения](docs/architecture.md#5-директория-кейса-и-кэширование).
 
+## Импорт DICOM в NIfTI
+
+```python
+import SimpleITK as sitk
+
+from ct3d.io.dicom_loader import import_dicom_series
+
+case = import_dicom_series("path/to/dicom")
+volume_path = case.path / "00_input" / "volume.nii.gz"
+image = sitk.ReadImage(str(volume_path))
+```
+
+Файл содержит единый КТ-объём в `int16` HU с исходной физической геометрией
+в пределах точности записи NIfTI. Путь к версии, которую используют этапы
+пайплайна, указан в манифесте кейса.
+
 ## Структура репозитория
 
 ```txt
