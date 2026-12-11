@@ -16,6 +16,8 @@ from ct3d.meshing.vtp import write_vtp
 
 _VOLUME_FILE = "volume.nii.gz"
 _LABELS_FILE = "labels.nii.gz"
+# Bump when mesh generation or VTP output changes.
+_MESH_STAGE_VERSION = "3"
 
 
 def prepare_working_volume(
@@ -77,9 +79,11 @@ def build_case_meshes(
 ) -> Path:
     """Publish VTPs in LPS (x, y, z) mm from the current effective label map.
 
-    Returns the cached or newly published run directory. Each foreground label
-    yields a mesh subject to the configured triangle cap and, when enabled,
-    a separate smoothed mesh. Raises MeshDecimationError if the cap cannot be met.
+    Returns the cached or newly published run directory. The cache key includes
+    the effective label run and file hash, both mesh settings and the stage version.
+    Each foreground label yields a mesh subject to the configured triangle cap
+    and, when enabled, a separate smoothed mesh. Raises MeshDecimationError if
+    the cap cannot be met.
     Raises ValueError for missing or invalid effective labels or no foreground.
     Image and filesystem errors propagate.
     """
@@ -121,7 +125,7 @@ def build_case_meshes(
     return case.run_stage(
         "04_meshes",
         write_meshes,
-        version="3",
+        version=_MESH_STAGE_VERSION,
         inputs={"labels": source},
         parameters={
             "source_run_id": history.current,

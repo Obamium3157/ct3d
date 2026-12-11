@@ -1,10 +1,12 @@
 from pathlib import Path
+from unittest.mock import Mock
 from xml.etree import ElementTree
 
 import numpy as np
 import pytest
 import SimpleITK as sitk
 
+from ct3d import pipeline
 from ct3d.core.case import CaseDirectory
 from ct3d.core.config import load_pipeline_config
 from ct3d.meshing import MeshDecimationError, SurfaceMesh, mask_to_mesh
@@ -140,3 +142,63 @@ def test_mesh_smoothing_publishes_separate_vtp_and_preserves_mask(
         smooth_run.name,
         capped_run.name,
     }
+
+    original_smoothed = smooth_run / "label_7_smoothed.vtp"
+    original_bytes = original_smoothed.read_bytes()
+    for update in ({"iterations": 3}, {"relaxation": 0.3}):
+        adjusted = config.model_copy(
+            update={"mesh_smoothing": config.mesh_smoothing.model_copy(update=update)}
+        )
+        adjusted_run = build_case_meshes(case, config=adjusted)
+        assert adjusted_run != smooth_run
+        assert (adjusted_run / original_smoothed.name).read_bytes() != original_bytes
+    assert build_case_meshes(case, config=config) == smooth_run
+    assert original_smoothed.read_bytes() == original_bytes
+
+
+def test_mesh_cache_reuses_published_vtp_and_rebuilds_on_stage_version_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = CaseDirectory("mesh-cache", root=tmp_path)
+    pixels = np.zeros((3, 3, 3), dtype=np.int16)
+    pixels[1, 1, 1] = 7
+    image = sitk.GetImageFromArray(pixels)
+
+    def write_labels(workspace: Path) -> None:
+        sitk.WriteImage(image, str(workspace / "labels.nii.gz"))
+
+    case.run_stage("03_effective", write_labels, version="1", inputs={}, parameters={})
+    config = load_pipeline_config()
+    build_surface = Mock(wraps=mask_to_mesh)
+    monkeypatch.setattr(pipeline, "mask_to_mesh", build_surface)
+
+    first = build_case_meshes(case, config=config)
+    build_surface.assert_called_once()
+    original = first / "label_7.vtp"
+    original_bytes = original.read_bytes()
+    original_mtime = original.stat().st_mtime_ns
+    build_surface.reset_mock()
+
+    reopened = CaseDirectory(case.path.name, root=tmp_path)
+    assert build_case_meshes(reopened, config=config) == first
+    build_surface.assert_not_called()
+
+    next_version = f"{pipeline._MESH_STAGE_VERSION}-test"
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "_MESH_STAGE_VERSION", next_version)
+        rebuilt = build_case_meshes(reopened, config=config)
+        assert rebuilt != first
+        build_surface.assert_called_once()
+        history = reopened.read_manifest().stages["04_meshes"]
+        assert history.current == rebuilt.name
+        assert history.runs[-1].version == next_version
+        assert (rebuilt / original.name).read_bytes() == original_bytes
+
+    build_surface.reset_mock()
+    assert build_case_meshes(reopened, config=config) == first
+    build_surface.assert_not_called()
+    history = reopened.read_manifest().stages["04_meshes"]
+    assert history.current == first.name
+    assert [run.run_id for run in history.runs] == [first.name, rebuilt.name]
+    assert original.read_bytes() == original_bytes
+    assert original.stat().st_mtime_ns == original_mtime
