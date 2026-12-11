@@ -13,52 +13,57 @@ Python 3.11 в lock-файле соответствуют этим двум пл
 
 ## Установка
 
-Запускайте команды из корня репозитория. На Windows используйте Git Bash,
-на Linux — Bash. Для настройки скопируйте `.env.example` в `.env` и при
-необходимости измените значения. Скрипты читают `.env` из корня и по умолчанию
-используют значения из `.env.example`. Относительные пути считаются от корня
-репозитория.
-
-| Переменная | Назначение |
-| --- | --- |
-| `UV_PROJECT_ENVIRONMENT` | Путь к отдельному виртуальному окружению |
-| `TOTALSEG_HOME_DIR` | Путь к локальному кэшу весов и папкам проверочных запусков |
-| `CT3D_CPU_CUDA_VISIBLE_DEVICES` | Значение `CUDA_VISIBLE_DEVICES` для проверки перехода на CPU |
-
 Выберите `cuda` для NVIDIA с драйвером, совместимым с CUDA 12.8, или `cpu` для
-сборки без CUDA. Для смены сборки повторите команду с нужным аргументом.
+сборки без CUDA. Из корня репозитория выполните команды для вашей оболочки.
+
+```powershell
+$env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.venv-seg'
+$env:TOTALSEG_HOME_DIR = Join-Path $PWD '.totalseg-cache'
+uv sync --project segmentation --locked --extra cuda
+```
 
 ```bash
-bash Scripts/install-segmentation.bash cuda  # Windows, Git Bash
-bash Scripts/install-segmentation.sh cuda    # Linux
+export UV_PROJECT_ENVIRONMENT="$PWD/.venv-seg"
+export TOTALSEG_HOME_DIR="$PWD/.totalseg-cache"
+uv sync --project segmentation --locked --extra cuda
 ```
 
 ## Подготовка весов
 
-Скрипт отключает отправку статистики использования и загружает веса в кэш из
-`.env`. Для проверочного запуска `--fast` используется `Dataset297` (3 мм).
-Команда `total_fast` также загружает `Dataset298` (6 мм) для предварительной
-обрезки. Для обычного профиля передайте `total`. В закреплённой версии оба
-набора берутся из релиза `v2.0.0-weights`.
+Для `standard` и `cpu` загрузите модели задачи `total` отдельной командой.
+Для `debug` передайте `total_fast`. Команда берёт веса из релиза
+`v2.0.0-weights` и сохраняет их в кэш.
 
 ```bash
-bash Scripts/download-segmentation-weights.sh total_fast
+uv run --project segmentation --locked --no-sync totalseg_download_weights --task total
 ```
 
-После загрузки библиотек и весов сегментацию можно запускать офлайн.
+При отсутствии нужного набора весов процесс завершится с ошибкой и укажет ID
+набора в логе. После установки окружения и загрузки весов расчёт работает офлайн.
 
-## Проверочный запуск
+## Запуск из ядра
 
-Возьмите [`example_ct_sm.nii.gz`](../THIRD_PARTY.md) из открытых тестов
-TotalSegmentator. SHA-256 файла `e50c00b2914e2cac0aaee8e7f3b5f57d44d9f21bfd5c0577271c54c0cb49e9fb`.
-Передайте путь к скачанному объёму. Входной файл храните вне Git.
+Откройте импортированный кейс из Python-окружения ядра. В примере
+`case_id` — псевдоним уже импортированного кейса.
 
-```bash
-bash Scripts/check-segmentation.sh /path/to/example_ct_sm.nii.gz
+```python
+from ct3d.core.case import CaseDirectory
+from ct3d.pipeline import prepare_working_volume
+from ct3d.segmentation import TotalSegmentator
+
+case = CaseDirectory(case_id)
+prepare_working_volume(case, profile="debug")
+result_dir = TotalSegmentator(case, profile="debug").segment_case(["aorta"])
 ```
 
-Если PyTorch видит CUDA, скрипт сначала проверяет GPU. Затем он скрывает GPU
-для одного процесса, применив `CT3D_CPU_CUDA_VISIBLE_DEVICES` из `.env`, и
-проверяет переход на CPU. Для каждой маски скрипт проверяет непустые метки,
-совпадение геометрии с входом и поле `device` в отчёте. Результаты сохраняются в
-новой папке `smoke.*` внутри `TOTALSEG_HOME_DIR`.
+В `result_dir` находятся `auto_labels.nii.gz`, `labels.json` и
+`provenance.json`. Фактическое устройство записывается в параметр `device`
+в provenance. stderr попыток и причины ошибок остаются в `logs/totalseg-*.log`
+внутри кейса. По умолчанию одна попытка ограничена 3600 секундами. Измените
+`timeout_seconds` нужного профиля в `configs/pipeline.yaml` при необходимости.
+
+Для проверки автоматического перехода на CPU задайте `CUDA_VISIBLE_DEVICES=-1`
+в окружении ядра и передайте `force=True` в `segment_case`, чтобы выполнить
+новый расчёт вместо чтения кэша. Профиль `cpu` выбирает CPU сразу.
+`debug` использует быструю модель 3 мм. `standard` и `cpu` используют модель
+1,5 мм с разбиением объёма и ROI по выбранным структурам.
