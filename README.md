@@ -102,6 +102,28 @@ image = volume.image
 восстанавливает исходную точность. Для прямого открытия в другом ПО доступен
 `00_input/volume.nii.gz` с геометрией в пределах точности формата NIfTI.
 
+## CT3D Planner в 3D Slicer
+
+1. Установите ядро и его зависимости из корня репозитория командой
+   `PythonSlicer -m pip install -e .`. На Windows используйте
+   `bin/PythonSlicer.exe` из каталога установки Slicer.
+2. В **Edit → Application Settings → Modules → Additional module paths**
+   добавьте абсолютный путь к `apps/slicer_module` и перезапустите Slicer.
+   Для запуска с временным путём используйте
+   `Slicer --additional-module-paths "<путь к репозиторию>/apps/slicer_module"`.
+   См. [настройки модулей Slicer](https://slicer.readthedocs.io/en/latest/user_guide/settings.html#additional-module-paths).
+3. В списке модулей откройте **CT3D → CT3D Planner**. Загрузите КТ
+   и при наличии карту меток как **LabelMap**. Выберите узлы в панели и нажмите
+   **Показать на срезах**. Выбор сохраняется со сценой. Профиль по умолчанию
+   берётся из `configs/pipeline.yaml` той же копии репозитория.
+
+Дымовой тест запускается в отдельном экземпляре Slicer и завершает его
+с кодом 0 при успехе. Укажите абсолютные пути к файлу теста и каталогу модуля.
+
+```text
+Slicer --testing --python-script "<путь к репозиторию>/tests/smoke_ct3d_planner.py" --additional-module-paths "<путь к репозиторию>/apps/slicer_module"
+```
+
 ## Структура репозитория
 
 ```txt
