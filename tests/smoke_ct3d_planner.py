@@ -11,7 +11,9 @@ import SimpleITK as sitk
 import slicer
 from pydicom.dataset import FileDataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
-from vtk import vtkMatrix4x4
+from qt import Qt
+from vtk import vtkMatrix4x4, vtkPolyData
+from vtk.util.numpy_support import numpy_to_vtk
 
 
 def write_dicom_series(directory: Path, pixels: np.ndarray) -> None:
@@ -99,7 +101,15 @@ def check_import(
 
 
 def check_segmentation(widget, directory: Path, image: sitk.Image) -> None:
+    from ct3d.core.config import load_structures_config
+
     ct = widget.volume_selector.currentNode()
+    scene = slicer.mrmlScene
+    transform = scene.AddNewNodeByClass("vtkMRMLLinearTransformNode", "КТ RAS")
+    translation = vtkMatrix4x4()
+    translation.SetElement(0, 3, 12.5)
+    transform.SetMatrixTransformToParent(translation)
+    ct.SetAndObserveTransformNodeID(transform.GetID())
     pixels = np.zeros_like(sitk.GetArrayViewFromImage(image))
     pixels[1, 1:3, 1:3] = 1
     pixels[1, 1:3, 3:5] = 20
@@ -109,6 +119,8 @@ def check_segmentation(widget, directory: Path, image: sitk.Image) -> None:
     cropped = sitk.RegionOfInterest(mask, (4, 2, 1), (1, 1, 1))
     path = directory / "auto_labels.nii.gz"
     sitk.WriteImage(cropped, str(path))
+    layout = slicer.app.layoutManager()
+    layout.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutOneUpRedSliceView)
     with patch("qt.QFileDialog") as dialog, patch("slicer.util.errorDisplay") as error:
         dialog.getOpenFileName.return_value = str(path)
         assert widget.segmentation_button.enabled
@@ -119,16 +131,41 @@ def check_segmentation(widget, directory: Path, image: sitk.Image) -> None:
 
     node = widget.logic.getParameterNode().segmentation
     assert node is not None
-    assert node.GetDisplayNode().GetVisibility()
+    assert layout.threeDWidget(0).isVisible()
+    display = node.GetDisplayNode()
+    assert display.GetVisibility() and display.GetVisibility3D()
+    assert display.GetDisplayRepresentationName3D() == "Closed surface"
+    assert node.GetParentTransformNode() == transform
     assert node.GetNodeReference(node.GetReferenceImageGeometryReferenceRole()) == ct
     segmentation = node.GetSegmentation()
     assert segmentation.GetNumberOfSegments() == 2
     ct_matrix = vtkMatrix4x4()
     ct.GetIJKToRASMatrix(ct_matrix)
+    ijk_to_ras = slicer.util.arrayFromVTKMatrix(ct_matrix)
+    config = load_structures_config(
+        Path(__file__).resolve().parents[1] / "configs" / "structures.yaml"
+    )
     for label, name in ((1, "aorta"), (20, "small_bowel")):
-        segment = segmentation.GetSegment(str(label))
+        segment_id = str(label)
+        segment = segmentation.GetSegment(segment_id)
         assert segment.GetName() == name
         assert segment.GetLabelValue() == label
+        style = config.structures[name]
+        if style.color is not None:
+            np.testing.assert_allclose(segment.GetColor(), style.color)
+        assert display.GetSegmentOpacity3D(segment_id) == (
+            1.0 if style.opacity is None else style.opacity
+        )
+        assert display.GetSegmentVisibility(segment_id)
+        assert display.GetSegmentVisibility3D(segment_id)
+        mesh = vtkPolyData()
+        assert node.GetClosedSurfaceRepresentation(segment_id, mesh)
+        assert mesh.GetNumberOfPolys() > 0
+        # Compare the surface center with the voxel center in local RAS mm.
+        center_xyz = np.argwhere(pixels == label).mean(axis=0)[::-1]
+        np.testing.assert_allclose(
+            mesh.GetCenter(), (ijk_to_ras @ [*center_xyz, 1])[:3], atol=0.1
+        )
         shared = segment.GetRepresentation(segmentation.GetSourceRepresentationName())
         matrix = vtkMatrix4x4()
         shared.GetImageToWorldMatrix(matrix)
@@ -142,6 +179,34 @@ def check_segmentation(widget, directory: Path, image: sitk.Image) -> None:
             slicer.util.arrayFromSegmentBinaryLabelmap(node, str(label), ct),
             pixels == label,
         )
+
+    table = widget.segments_table
+    assert table.isVisible()
+    assert set(table.displayedSegmentIDs()) == {"1", "20"}
+    model = table.model()
+    proxy = table.sortFilterProxyModel()
+    row = table.rowForSegmentID("1")
+    opacity = proxy.index(row, model.opacityColumn)
+    assert proxy.setData(opacity, "0.35", Qt.EditRole)
+    assert display.GetSegmentOpacity3D("1") == 0.35
+    assert display.GetSegmentOpacity3D("20") == 1.0
+    slicer.app.processEvents()
+    eye = table.tableWidget().indexWidget(proxy.index(row, model.visibilityColumn))
+    eye.click()
+    assert not display.GetSegmentVisibility("1")
+    assert display.GetSegmentVisibility("20")
+    eye.click()
+    assert display.GetSegmentVisibility("1")
+    eye.click()
+
+    other_ct = scene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", "Другая КТ")
+    widget.volume_selector.setCurrentNode(other_ct)
+    assert not display.GetVisibility3D()
+    assert not table.isVisible()
+    widget.volume_selector.setCurrentNode(ct)
+    scene.RemoveNode(other_ct)
+    assert display.GetVisibility3D()
+    assert not display.GetSegmentVisibility("1")
 
     cropped += 99
     sitk.WriteImage(cropped, str(path))
@@ -159,16 +224,58 @@ def check_segmentation(widget, directory: Path, image: sitk.Image) -> None:
     assert slicer.util.loadScene(scene_path)
     restored = widget.logic.getParameterNode().segmentation
     assert restored is not None
+    assert table.segmentationNode() == restored
+    assert restored.GetDisplayNode().GetSegmentOpacity3D("1") == 0.35
+    assert not restored.GetDisplayNode().GetSegmentVisibility("1")
     ct = widget.volume_selector.currentNode()
     assert (
         restored.GetNodeReference(restored.GetReferenceImageGeometryReferenceRole())
         == ct
     )
     for label in (1, 20):
+        mesh = vtkPolyData()
+        assert restored.GetClosedSurfaceRepresentation(str(label), mesh)
+        assert mesh.GetNumberOfPolys() > 0
         np.testing.assert_array_equal(
             slicer.util.arrayFromSegmentBinaryLabelmap(restored, str(label), ct),
             pixels == label,
         )
+
+    changed = np.zeros_like(pixels)
+    changed[0, 1:3, 1:3] = 1
+    replacement = sitk.GetImageFromArray(changed)
+    replacement.CopyInformation(image)
+    sitk.WriteImage(replacement, str(path))
+    with patch("qt.QFileDialog") as dialog, patch("slicer.util.errorDisplay") as error:
+        dialog.getOpenFileName.return_value = str(path)
+        widget.segmentation_button.click()
+        wait_for_import(widget)
+        error.assert_not_called()
+    updated = widget.logic.getParameterNode().segmentation
+    assert updated != restored
+    assert not restored.GetDisplayNode().GetVisibility()
+    assert updated.GetDisplayNode().GetVisibility3D()
+    assert table.segmentationNode() == updated
+    assert set(table.displayedSegmentIDs()) == {"1"}
+    mesh = vtkPolyData()
+    assert updated.GetClosedSurfaceRepresentation("1", mesh)
+    np.testing.assert_allclose(
+        mesh.GetCenter(), (ijk_to_ras @ [1.5, 1.5, 0, 1])[:3], atol=0.1
+    )
+    # Replace the binary labelmap through the logic used by Segment Editor.
+    edited = slicer.vtkOrientedImageData()
+    edited.SetExtent(ct.GetImageData().GetExtent())
+    edited.SetGeometryFromImageToWorldMatrix(ct_matrix)
+    edited.GetPointData().SetScalars(
+        numpy_to_vtk((pixels == 1).astype(np.uint8).ravel(), deep=True)
+    )
+    assert slicer.modules.segmentations.logic().SetBinaryLabelmapToSegment(
+        edited, updated, "1"
+    )
+    assert updated.GetClosedSurfaceRepresentation("1", mesh)
+    np.testing.assert_allclose(
+        mesh.GetCenter(), (ijk_to_ras @ [1.5, 1.5, 1, 1])[:3], atol=0.1
+    )
 
 
 def run() -> None:

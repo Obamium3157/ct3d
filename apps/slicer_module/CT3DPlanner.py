@@ -1,6 +1,7 @@
 """3D Slicer interface for the CT3D research toolkit."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -13,14 +14,37 @@ from slicer.ScriptedLoadableModule import (
     ScriptedLoadableModuleWidget,
 )
 from slicer.util import VTKObservationMixin
+from vtk import vtkCommand, vtkMatrix4x4
 
 if TYPE_CHECKING:
     from ct3d.core.grid import Grid
-    from ct3d.core.models import LabelMap, Volume
+    from ct3d.core.models import Volume
 
 _PIPELINE_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "pipeline.yaml"
 _STRUCTURES_CONFIG = _PIPELINE_CONFIG.with_name("structures.yaml")
 _DISCLAIMER = "Исследовательский и учебный инструмент. Не медицинское изделие."
+
+
+@dataclass
+class _PreparedSegmentation:
+    grid: "Grid"
+    segmentation: slicer.vtkSegmentation
+    opacities: dict[str, float]
+
+
+def _ijk_to_ras(grid: "Grid") -> vtkMatrix4x4:
+    """Convert a voxel grid in LPS mm to Slicer's IJK-to-RAS matrix in mm."""
+    import numpy as np
+
+    from ct3d.core.coords import lps_ras_affine
+
+    affine = np.eye(4)
+    # Affine columns are in (x, y, z) order, unlike Grid.spacing.
+    affine[:3, :3] = grid.direction * grid.spacing[::-1]
+    affine[:3, 3] = grid.origin
+    matrix = vtkMatrix4x4()
+    matrix.DeepCopy(lps_ras_affine(affine).ravel())
+    return matrix
 
 
 class CT3DPlanner(ScriptedLoadableModule):
@@ -65,29 +89,19 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
     @staticmethod
     def add_ct_volume(volume: "Volume") -> slicer.vtkMRMLScalarVolumeNode:
         """Publish a CT in the scene with its voxel-to-RAS affine in mm."""
-        import numpy as np
         import SimpleITK as sitk
-        from vtk import vtkMatrix4x4
 
-        from ct3d.core.coords import lps_ras_affine
-
-        grid = volume.grid
-        ijk_to_lps = np.eye(4)
-        # Affine columns are in (x, y, z) order, unlike Grid.spacing.
-        ijk_to_lps[:3, :3] = grid.direction * grid.spacing[::-1]
-        ijk_to_lps[:3, 3] = grid.origin
-        ijk_to_ras = vtkMatrix4x4()
-        ijk_to_ras.DeepCopy(lps_ras_affine(ijk_to_lps).ravel())
         # Both SimpleITK's NumPy view and Slicer expect (z, y, x) voxel order.
         return slicer.util.addVolumeFromArray(
-            sitk.GetArrayViewFromImage(volume.image), ijk_to_ras, name="КТ"
+            sitk.GetArrayViewFromImage(volume.image),
+            _ijk_to_ras(volume.grid),
+            name="КТ",
         )
 
     @staticmethod
     def ct_grid(volume: slicer.vtkMRMLScalarVolumeNode) -> "Grid":
         """Snapshot the CT voxel grid in local LPS mm on the scene thread."""
         import numpy as np
-        from vtk import vtkMatrix4x4
 
         from ct3d.core.coords import lps_ras_affine
         from ct3d.core.grid import Grid
@@ -106,8 +120,11 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
         return Grid((z, y, x), (sz, sy, sx), (ox, oy, oz), axes / spacing)
 
     @staticmethod
-    def read_segmentation(path: str, grid: "Grid") -> "LabelMap":
-        """Load and align project labels without accessing the MRML scene."""
+    def prepare_segmentation(path: str, grid: "Grid") -> _PreparedSegmentation:
+        """Build surfaces in local RAS mm on a worker without accessing MRML."""
+        import SimpleITK as sitk
+        from vtk.util.numpy_support import numpy_to_vtk
+
         from ct3d.core.config import ConfigError, load_structures_config
         from ct3d.io.nifti_loader import load_nifti_labels
 
@@ -115,44 +132,63 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
             structures = load_structures_config(_STRUCTURES_CONFIG)
         except ConfigError:
             raise ValueError("Проверьте справочник configs/structures.yaml.") from None
-        return load_nifti_labels(path, structures, reference_grid=grid)
+        labels = load_nifti_labels(path, structures, reference_grid=grid)
 
-    @staticmethod
-    def add_segmentation(
-        labels: "LabelMap", volume: slicer.vtkMRMLScalarVolumeNode
-    ) -> slicer.vtkMRMLSegmentationNode:
-        """Publish an aligned label map as editable segments in the CT geometry."""
-        import SimpleITK as sitk
-        from vtk import vtkMatrix4x4
-        from vtk.util.numpy_support import numpy_to_vtk
-
-        ijk_to_ras = vtkMatrix4x4()
-        volume.GetIJKToRASMatrix(ijk_to_ras)
         shared = slicer.vtkOrientedImageData()
         # VTK dimensions are (x, y, z). Flatten the (z, y, x) view with x fastest.
-        shared.SetDimensions(*labels.grid.size[::-1])
-        shared.SetGeometryFromImageToWorldMatrix(ijk_to_ras)
+        shared.SetDimensions(*grid.size[::-1])
+        shared.SetGeometryFromImageToWorldMatrix(_ijk_to_ras(grid))
         pixels = sitk.GetArrayViewFromImage(labels.image)
         shared.GetPointData().SetScalars(numpy_to_vtk(pixels.ravel(), deep=True))
 
-        scene = slicer.mrmlScene
-        node = scene.CreateNodeByClass("vtkMRMLSegmentationNode")
-        node.SetName(scene.GenerateUniqueName("Сегментация КТ"))
-        segmentation = node.GetSegmentation()
+        segmentation = slicer.vtkSegmentation()
         representation = (
             slicer.vtkSegmentationConverter.GetBinaryLabelmapRepresentationName()
         )
+        segmentation.SetSourceRepresentationName(representation)
+        opacities = {}
         for label_id, name in labels.names.items():
+            style = structures.structures[name]
+            segment_id = str(label_id)
             segment = slicer.vtkSegment()
             segment.SetName(name)
             segment.SetLabelValue(label_id)
+            if style.color is not None:
+                segment.SetColor(*style.color)
+            if style.opacity is not None:
+                opacities[segment_id] = style.opacity
             segment.AddRepresentation(representation, shared)
-            if not segmentation.AddSegment(segment, str(label_id)):
+            if not segmentation.AddSegment(segment, segment_id):
                 raise RuntimeError("Не удалось создать сегменты в 3D Slicer.")
+        surface = slicer.vtkSegmentationConverter.GetClosedSurfaceRepresentationName()
+        if not segmentation.CreateRepresentation(surface):
+            raise RuntimeError("Не удалось построить 3D-поверхности сегментов.")
+        return _PreparedSegmentation(grid, segmentation, opacities)
+
+    @staticmethod
+    def add_segmentation(
+        prepared: _PreparedSegmentation, volume: slicer.vtkMRMLScalarVolumeNode
+    ) -> slicer.vtkMRMLSegmentationNode:
+        """Publish editable segments and their surfaces in the CT reference frame."""
+        scene = slicer.mrmlScene
+        node = scene.CreateNodeByClass("vtkMRMLSegmentationNode")
+        node.SetName(scene.GenerateUniqueName("Сегментация КТ"))
+        node.SetAndObserveSegmentation(prepared.segmentation)
         scene.AddNode(node)
         node.SetAndObserveTransformNodeID(volume.GetTransformNodeID())
         node.SetReferenceImageGeometryParameterFromVolumeNode(volume)
         node.CreateDefaultDisplayNodes()
+        display = node.GetDisplayNode()
+        converter = slicer.vtkSegmentationConverter
+        with slicer.util.NodeModify(display):
+            display.SetPreferredDisplayRepresentationName3D(
+                converter.GetClosedSurfaceRepresentationName()
+            )
+            display.SetPreferredDisplayRepresentationName2D(
+                converter.GetBinaryLabelmapRepresentationName()
+            )
+            for segment_id, opacity in prepared.opacities.items():
+                display.SetSegmentOpacity3D(segment_id, opacity)
         return node
 
 
@@ -165,7 +201,8 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         VTKObservationMixin.__init__(self)
         self._parameters: CT3DPlannerParameters | None = None
         self._gui_tag: int | None = None
-        self._import: Future[Volume] | Future[LabelMap] | None = None
+        self._parameter_observer: int | None = None
+        self._import: Future[Volume] | Future[_PreparedSegmentation] | None = None
         self._reference_volume: slicer.vtkMRMLScalarVolumeNode | None = None
         self._import_cancelled = False
         super().__init__(parent)
@@ -214,6 +251,13 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         )
         form.addRow(self.show_button)
 
+        self.segments_table = slicer.qMRMLSegmentsTableView()
+        self.segments_table.setMRMLScene(slicer.mrmlScene)
+        self.segments_table.setOpacityColumnVisible(True)
+        self.segments_table.setAccessibleName("Отображение структур")
+        self.segments_table.hide()
+        self.layout.addWidget(self.segments_table)
+
         self.profile_status = qt.QLabel(self._core_status())
         self.profile_status.wordWrap = True
         form.addRow(self.profile_status)
@@ -235,15 +279,39 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self._gui_tag = self._parameters.connectParametersToGui(
                 {"volume": self.volume_selector, "labels": self.label_selector}
             )
+            self._parameter_observer = self._parameters.AddObserver(
+                vtkCommand.ModifiedEvent, self._update_segmentation_controls, -1.0
+            )
+        self._update_segmentation_controls()
         self._update_button()
 
     def exit(self) -> None:
         """Disconnect the selectors from the scene's parameter node."""
         if self._parameters is not None:
+            self._parameters.RemoveObserver(self._parameter_observer)
             self._parameters.disconnectGui(self._gui_tag)
             self._parameters = None
+            self._parameter_observer = None
             self._gui_tag = None
+        self._update_segmentation_controls()
         self._update_button()
+
+    def _update_segmentation_controls(self, *_event: object) -> None:
+        parameters = self._parameters
+        node = None
+        if parameters is not None and parameters.segmentation is not None:
+            segmentation = parameters.segmentation
+            reference = segmentation.GetNodeReference(
+                segmentation.GetReferenceImageGeometryReferenceRole()
+            )
+            matches = reference is not None and reference == parameters.volume
+            display = segmentation.GetDisplayNode()
+            if display is not None:
+                display.SetVisibility3D(matches)
+                if matches:
+                    node = segmentation
+        self.segments_table.setSegmentationNode(node)
+        self.segments_table.setVisible(node is not None)
 
     def cleanup(self) -> None:
         """Release parameter bindings, import resources and scene observers."""
@@ -326,7 +394,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             return
         self._reference_volume = volume
         self._import = self._import_executor.submit(
-            self.logic.read_segmentation, path, grid
+            self.logic.prepare_segmentation, path, grid
         )
         self._show_import_progress()
 
@@ -359,10 +427,8 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if self._import_cancelled:
             return
         try:
-            from ct3d.core.models import LabelMap
-
             result = future.result()
-            if isinstance(result, LabelMap):
+            if isinstance(result, _PreparedSegmentation):
                 self._finish_segmentation(result, reference)
                 return
             volume = self.logic.add_ct_volume(result)
@@ -406,7 +472,9 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         )
 
     def _finish_segmentation(
-        self, labels: "LabelMap", reference: slicer.vtkMRMLScalarVolumeNode | None
+        self,
+        prepared: _PreparedSegmentation,
+        reference: slicer.vtkMRMLScalarVolumeNode | None,
     ) -> None:
         parameters = self._parameters or self.logic.getParameterNode()
         if (
@@ -414,17 +482,23 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             or reference.GetScene() != slicer.mrmlScene
             or reference != parameters.volume
             or reference.GetImageData() is None
-            or labels.grid != self.logic.ct_grid(reference)
+            or prepared.grid != self.logic.ct_grid(reference)
         ):
             slicer.util.errorDisplay("Выбранная КТ изменилась. Повторите импорт маски.")
             return
-        node = self.logic.add_segmentation(labels, reference)
+        node = self.logic.add_segmentation(prepared, reference)
         self._hide_segmentation(parameters.segmentation)
         parameters.segmentation = node
         parameters.labels = None
         slicer.util.setSliceViewerLayers(
             background=reference, foreground=None, label=None, fit=True
         )
+        layout = slicer.app.layoutManager()
+        if not any(
+            layout.threeDWidget(i).isVisible() for i in range(layout.threeDViewCount)
+        ):
+            layout.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView)
+        slicer.util.resetThreeDViews()
 
     @staticmethod
     def _hide_segmentation(node: slicer.vtkMRMLSegmentationNode | None) -> None:
@@ -441,7 +515,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 reference = node.GetNodeReference(
                     node.GetReferenceImageGeometryReferenceRole()
                 )
-                node.GetDisplayNode().SetVisibility(
+                node.GetDisplayNode().SetVisibility2D(
                     labels is None and volume == reference
                 )
             slicer.util.setSliceViewerLayers(background=volume, label=labels, fit=True)
