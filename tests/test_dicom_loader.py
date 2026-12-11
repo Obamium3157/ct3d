@@ -6,7 +6,12 @@ import pytest
 import SimpleITK as sitk
 from pydicom import dcmread
 from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
-from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
+from pydicom.uid import (
+    CTImageStorage,
+    EnhancedCTImageStorage,
+    ExplicitVRLittleEndian,
+    generate_uid,
+)
 
 from ct3d.io.anonymize import anonymize_ct_header
 from ct3d.io.dicom_loader import (
@@ -136,6 +141,122 @@ def test_load_rejects_mixed_series(series: Path) -> None:
 
     with pytest.raises(DicomSeriesError, match="multiple SeriesInstanceUIDs"):
         load_dicom_series(series)
+
+
+@pytest.mark.parametrize(
+    ("tag", "value", "message"),
+    [
+        ("StudyInstanceUID", generate_uid(), "inconsistent StudyInstanceUID"),
+        ("FrameOfReferenceUID", generate_uid(), "inconsistent FrameOfReferenceUID"),
+        ("ImageType", ["ORIGINAL", "PRIMARY", "LOCALIZER"], "localizer/scout"),
+        ("SOPClassUID", EnhancedCTImageStorage, "Enhanced CT"),
+        ("NumberOfFrames", 2, "multi-frame CT"),
+        ("NumberOfTemporalPositions", 2, "multiple temporal positions"),
+        ("TemporalPositionIdentifier", 2, "inconsistent TemporalPositionIdentifier"),
+        ("BodyPartExamined", "HEAD", "unsupported BodyPartExamined"),
+        ("BodyPartExamined", "PELVIS", "inconsistent BodyPartExamined"),
+        ("SeriesDescription", "ARTERIAL", "inconsistent contrast phase"),
+        ("SeriesDescription", "Native and arterial", "conflicting contrast phase"),
+    ],
+)
+def test_rejects_mixed_or_unsupported_slices(
+    series: Path, tag: str, value: object, message: str
+) -> None:
+    for path in series.iterdir():
+        ds = dcmread(path)
+        ds.BodyPartExamined = "ABDOMENPELVIS"
+        ds.SeriesDescription = "CT abdomen - Portal venous"
+        ds.TemporalPositionIdentifier = 1
+        if path.name == "m.dcm":
+            setattr(ds, tag, value)
+        ds.save_as(path)
+
+    with pytest.raises(
+        DicomSeriesError, match=rf"file #2: {message}|file #3: {message}"
+    ):
+        load_dicom_series(series)
+
+
+def test_rejects_duplicate_instance_with_distinct_geometry(series: Path) -> None:
+    path = series / "m.dcm"
+    ds = dcmread(path)
+    ds.SOPInstanceUID = dcmread(series / "a.dcm").SOPInstanceUID
+    ds.save_as(path)
+
+    with pytest.raises(DicomSeriesError, match="duplicate SOPInstanceUID"):
+        load_dicom_series(series)
+
+
+def test_missing_middle_slice_detected_from_declared_spacing(series: Path) -> None:
+    for path in series.iterdir():
+        ds = dcmread(path)
+        ds.SpacingBetweenSlices = 2.5
+        ds.save_as(path)
+    assert load_dicom_series(series).grid.spacing[0] == pytest.approx(2.5)
+
+    (series / "m.dcm").unlink()
+    with pytest.raises(
+        DicomGeometryError, match="SpacingBetweenSlices.*missing slices"
+    ):
+        load_dicom_series(series)
+
+
+def test_nifti_import_requires_requested_region_and_phase(
+    series: Path, tmp_path: Path
+) -> None:
+    for path in series.iterdir():
+        ds = dcmread(path)
+        ds.BodyPartExamined = "ABDOMENPELVIS"
+        ds.SeriesDescription = "PHI_MARKER, portal-venous"
+        ds.save_as(path)
+
+    volume = load_dicom_series(
+        series,
+        expected_body_part="ABDOMENPELVIS",
+        expected_contrast_phase="portal_venous",
+    )
+    assert volume.metadata.contrast_phase == "portal_venous"
+    root = tmp_path / "cases"
+    with pytest.raises(DicomSeriesError, match="requested study region"):
+        import_dicom_series(series, root=root, expected_body_part="PELVIS")
+    with pytest.raises(DicomSeriesError, match="requested contrast phase"):
+        import_dicom_series(series, root=root, expected_contrast_phase="arterial")
+    assert not root.exists()
+    case = import_dicom_series(
+        series, root=root, expected_contrast_phase="portal_venous"
+    )
+    manifest = case.read_manifest()
+    assert manifest.stages["00_input"].runs[0].parameters == {
+        "body_part": "ABDOMENPELVIS",
+        "contrast_phase": "portal_venous",
+        "warnings": [],
+    }
+    assert "PHI_MARKER" not in manifest.model_dump_json()
+
+
+def test_unknown_phase_is_not_treated_as_noncontrast(series: Path) -> None:
+    for path in series.iterdir():
+        ds = dcmread(path)
+        ds.SeriesDescription = "Portal vein"
+        ds.ContrastBolusAgent = "TEST"
+        ds.save_as(path)
+
+    assert load_dicom_series(series).metadata.contrast_phase is None
+    with pytest.raises(DicomSeriesError, match="requested contrast phase"):
+        load_dicom_series(series, expected_contrast_phase="noncontrast")
+
+
+def test_noncontrast_is_accepted_with_warning(series: Path, tmp_path: Path) -> None:
+    for path in series.iterdir():
+        ds = dcmread(path)
+        ds.ContrastBolusAgentPhase = "PRE_CONTRAST"
+        ds.save_as(path)
+
+    assert load_dicom_series(series).metadata.contrast_phase == "noncontrast"
+    case = import_dicom_series(series, root=tmp_path / "cases")
+    parameters = case.read_manifest().stages["00_input"].runs[0].parameters
+    assert parameters["contrast_phase"] == "noncontrast"
+    assert "Noncontrast CT; vessel delineation may be limited" in parameters["warnings"]
 
 
 def test_failed_pixel_decode_reports_ordinal_without_path(series: Path) -> None:
