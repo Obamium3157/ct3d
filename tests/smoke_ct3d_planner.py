@@ -3,14 +3,103 @@
 import traceback
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+from unittest.mock import patch
 
+import numpy as np
+import SimpleITK as sitk
 import slicer
+from pydicom.dataset import FileDataset, FileMetaDataset
+from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
+from vtk import vtkMatrix4x4
+
+
+def write_dicom_series(directory: Path, pixels: np.ndarray) -> None:
+    """Write a synthetic CT series with filenames reversed from slice order."""
+    directory.mkdir()
+    series_uid = generate_uid()
+    for z, plane in enumerate(pixels):
+        path = directory / f"{len(pixels) - z}.dcm"
+        meta = FileMetaDataset()
+        meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        meta.MediaStorageSOPClassUID = CTImageStorage
+        meta.MediaStorageSOPInstanceUID = generate_uid()
+        ds = FileDataset(path, {}, file_meta=meta)
+        ds.SOPClassUID = CTImageStorage
+        ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
+        ds.SeriesInstanceUID = series_uid
+        ds.Modality = "CT"
+        ds.ImageOrientationPatient = [0, 1, 0, 0, 0, -1]
+        ds.ImagePositionPatient = [13 - z * 2.5, 20, -40]
+        ds.PixelSpacing = [0.8, 0.6]
+        ds.Rows, ds.Columns = plane.shape
+        ds.SamplesPerPixel = 1
+        ds.PhotometricInterpretation = "MONOCHROME2"
+        ds.BitsAllocated = ds.BitsStored = 16
+        ds.HighBit = 15
+        ds.PixelRepresentation = 1
+        ds.RescaleIntercept = 0
+        ds.RescaleSlope = 1
+        ds.PixelData = plane.astype("<i2").tobytes()
+        ds.save_as(path, enforce_file_format=True)
+
+
+def wait_for_import(widget) -> None:
+    deadline = monotonic() + 10
+    while not widget.dicom_button.enabled and monotonic() < deadline:
+        slicer.app.processEvents()
+        sleep(0.01)
+    assert widget.dicom_button.enabled
+    assert widget.nifti_button.enabled
+
+
+def check_import(
+    widget, path: Path, pixels: np.ndarray, affine, *, dicom: bool
+) -> None:
+    layout = slicer.app.layoutManager()
+    layout.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutOneUpRedSliceView)
+    before = widget.volume_selector.currentNode()
+    with patch("qt.QFileDialog") as dialog:
+        if dicom:
+            dialog.getExistingDirectory.return_value = str(path)
+            widget.dicom_button.click()
+            dialog.getExistingDirectory.assert_called_once()
+        else:
+            dialog.getOpenFileName.return_value = str(path)
+            widget.nifti_button.click()
+            dialog.getOpenFileName.assert_called_once()
+    assert not widget.dicom_button.enabled
+    wait_for_import(widget)
+
+    volume = widget.volume_selector.currentNode()
+    assert volume is not None and volume != before, (
+        widget._import_cancelled,
+        widget.volume_selector.nodeCount(),
+        widget.logic.getParameterNode().volume,
+    )
+    assert widget.logic.getParameterNode().volume == volume
+    np.testing.assert_array_equal(slicer.util.arrayFromVolume(volume), pixels)
+    matrix = vtkMatrix4x4()
+    volume.GetIJKToRASMatrix(matrix)
+    np.testing.assert_allclose(
+        slicer.util.arrayFromVTKMatrix(matrix), affine, atol=1e-6
+    )
+
+    assert layout.layout == slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView
+    for color, orientation in (
+        ("Red", "Axial"),
+        ("Yellow", "Sagittal"),
+        ("Green", "Coronal"),
+    ):
+        view = layout.sliceWidget(color)
+        assert view.isVisible()
+        assert view.mrmlSliceNode().GetOrientation() == orientation
+        assert view.mrmlSliceCompositeNode().GetBackgroundVolumeID() == volume.GetID()
+        assert not view.mrmlSliceCompositeNode().GetLabelVolumeID()
 
 
 def run() -> None:
     """Check core imports, module activation, slice layers and MRML persistence."""
-    import numpy as np
-
     from ct3d.core.config import load_pipeline_config
     from ct3d.pipeline import prepare_working_volume
 
@@ -62,6 +151,43 @@ def run() -> None:
     scene.RemoveNode(widget.volume_selector.currentNode())
     assert widget.logic.getParameterNode().volume is None
     assert not widget.show_button.enabled
+
+    pixels = np.arange(60, dtype=np.int16).reshape((3, 4, 5)) - 40
+    with TemporaryDirectory() as output:
+        directory = Path(output)
+        write_dicom_series(directory / "dicom", pixels)
+        check_import(
+            widget,
+            directory / "dicom",
+            pixels,
+            [[0, 0, 2.5, -13], [-0.6, 0, 0, -20], [0, -0.8, 0, -40], [0, 0, 0, 1]],
+            dicom=True,
+        )
+
+        nifti = directory / "prepared.nii.gz"
+        image = sitk.GetImageFromArray(pixels)
+        image.SetSpacing((0.5, 1.25, 2.5))
+        image.SetOrigin((13, 20, -40))
+        image.SetDirection((0.6, 0.8, 0, 0.8, -0.6, 0, 0, 0, 1))
+        sitk.WriteImage(image, str(nifti))
+        check_import(
+            widget,
+            nifti,
+            pixels,
+            [[-0.3, -1, 0, -13], [-0.4, 0.75, 0, -20], [0, 0, 2.5, -40], [0, 0, 0, 1]],
+            dicom=False,
+        )
+
+        previous = widget.volume_selector.currentNode()
+        with patch("slicer.util.errorDisplay") as error_display:
+            widget._start_import(str(directory / "missing.nii"), dicom=False)
+            wait_for_import(widget)
+            error_display.assert_called_once()
+            widget._start_import(str(nifti), dicom=False)
+            widget.cancel_import_button.click()
+            wait_for_import(widget)
+            error_display.assert_called_once()
+        assert widget.volume_selector.currentNode() == previous
 
 
 if __name__ == "__main__":
