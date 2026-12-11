@@ -1,32 +1,38 @@
+from logging import DEBUG
 from pathlib import Path
 
 import numpy as np
 import pytest
 import SimpleITK as sitk
 from pydicom import dcmread
-from pydicom.dataset import FileDataset, FileMetaDataset
+from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 
+from ct3d.io.anonymize import anonymize_ct_header
 from ct3d.io.dicom_loader import (
     DicomGeometryError,
     DicomReadError,
     DicomSeriesError,
+    import_dicom_series,
     load_dicom_series,
 )
 
 
 @pytest.fixture
 def series(tmp_path: Path) -> Path:
-    series_uid, frame_uid = generate_uid(), generate_uid()
+    directory = tmp_path / "source"
+    directory.mkdir()
+    study_uid, series_uid, frame_uid = (generate_uid() for _ in range(3))
     # File names and InstanceNumber run backwards relative to physical order.
     for z, filename in enumerate(("z.dcm", "m.dcm", "a.dcm")):
         meta = FileMetaDataset()
         meta.TransferSyntaxUID = ExplicitVRLittleEndian
         meta.MediaStorageSOPClassUID = CTImageStorage
         meta.MediaStorageSOPInstanceUID = generate_uid()
-        ds = FileDataset(tmp_path / filename, {}, file_meta=meta)
+        ds = FileDataset(directory / filename, {}, file_meta=meta)
         ds.SOPClassUID = meta.MediaStorageSOPClassUID
         ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
+        ds.StudyInstanceUID = study_uid
         ds.SeriesInstanceUID = series_uid
         ds.FrameOfReferenceUID = frame_uid
         ds.Modality = "CT"
@@ -47,8 +53,8 @@ def series(tmp_path: Path) -> Path:
         ds.RescaleIntercept = -1024
         ds.RescaleSlope = z + 1
         ds.PixelData = (np.arange(8, dtype="<u2") + z * 100).tobytes()
-        ds.save_as(tmp_path / filename, enforce_file_format=True)
-    return tmp_path
+        ds.save_as(directory / filename, enforce_file_format=True)
+    return directory
 
 
 def test_load_dicom_series_preserves_geometry_and_hu(series: Path) -> None:
@@ -166,3 +172,120 @@ def test_load_rejects_burned_in_annotations(series: Path) -> None:
 
     with pytest.raises(DicomSeriesError, match="containing annotations"):
         load_dicom_series(series)
+
+
+def test_anonymize_header_filters_phi_and_remaps_uids(series: Path) -> None:
+    first, second = (dcmread(series / filename) for filename in ("z.dcm", "m.dcm"))
+    first.PatientBirthDate = "19000101"
+    first.AccessionNumber = "PHI_MARKER"
+    first.InstitutionName = "PHI_MARKER"
+    first.StudyDescription = "PHI_MARKER"
+    first.add_new((0x0011, 0x0010), "LO", "TEST")
+    first.add_new((0x0011, 0x1010), "LO", "PHI_MARKER")
+    nested = Dataset()
+    nested.PatientID = "PHI_MARKER"
+    first.RequestAttributesSequence = [nested]
+
+    uid_map = {}
+    clean = anonymize_ct_header(first, uid_map)
+    other = anonymize_ct_header(second, uid_map)
+    assert not hasattr(clean, "file_meta")
+    assert not any(element.tag.is_private or element.VR == "SQ" for element in clean)
+    for tag in (
+        "PatientName",
+        "PatientID",
+        "PatientBirthDate",
+        "AccessionNumber",
+        "InstitutionName",
+        "StudyDescription",
+        "PixelData",
+    ):
+        assert tag not in clean
+        assert tag in first
+    for tag in ("StudyInstanceUID", "SeriesInstanceUID", "FrameOfReferenceUID"):
+        assert clean[tag].value.is_valid
+        assert clean[tag].value != first[tag].value
+        assert clean[tag].value == other[tag].value
+        assert clean[tag].value != anonymize_ct_header(first, {})[tag].value
+    assert clean.SOPInstanceUID.is_valid
+    assert clean.SOPInstanceUID not in (first.SOPInstanceUID, other.SOPInstanceUID)
+    assert clean.SOPClassUID == CTImageStorage
+    assert clean.ImagePositionPatient == first.ImagePositionPatient
+
+
+def test_import_publishes_only_anonymized_volume(
+    series: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    filename = series / "PHI_MARKER.dcm"
+    (series / "z.dcm").rename(filename)
+    ds = dcmread(filename)
+    ds.PatientID = "PHI_MARKER"
+    ds.save_as(filename)
+    (series / "notes.txt").write_text("PHI_MARKER", encoding="utf-8")
+    originals = {path: path.read_bytes() for path in series.iterdir()}
+
+    root = tmp_path / "cases"
+    with caplog.at_level(DEBUG, logger="pydicom"):
+        case = import_dicom_series(series, root=root)
+    assert "PHI_MARKER" not in caplog.text
+    manifest = case.read_manifest()
+    assert manifest.case_id == case.path.name
+    assert manifest.case_id.startswith("case_")
+    assert import_dicom_series(series, root=root).path != case.path
+    assert {path: path.read_bytes() for path in series.iterdir()} == originals
+
+    stage = manifest.stages["00_input"]
+    run = stage.runs[0]
+    assert stage.current == run.run_id
+    assert run.outputs == ["volume.nii.gz"]
+    assert set(run.input_hashes) == {"file_1", "file_2", "file_3", "file_4"}
+    assert "PHI_MARKER" not in manifest.model_dump_json()
+    assert ds.SeriesInstanceUID not in manifest.model_dump_json()
+    volume_path = case.path / "00_input" / run.run_id / "volume.nii.gz"
+    assert {path for path in case.path.rglob("*") if path.is_file()} == {
+        case.path / "manifest.json",
+        case.path / ".manifest.lock",
+        volume_path,
+    }
+
+    image = sitk.ReadImage(str(volume_path))
+    expected = load_dicom_series(series).image
+    assert image.GetOrigin() == pytest.approx(expected.GetOrigin())
+    assert image.GetSpacing() == pytest.approx(expected.GetSpacing())
+    assert image.GetDirection() == pytest.approx(expected.GetDirection())
+    assert image.GetPixelID() == sitk.sitkInt16
+    np.testing.assert_array_equal(
+        sitk.GetArrayFromImage(image), sitk.GetArrayFromImage(expected)
+    )
+    metadata = " ".join(image.GetMetaData(key) for key in image.GetMetaDataKeys())
+    assert "PHI_MARKER" not in metadata
+    assert ds.SeriesInstanceUID not in metadata
+
+
+def test_import_does_not_publish_a_grid_changed_by_nifti(
+    series: Path, tmp_path: Path
+) -> None:
+    for index, name in enumerate(("z.dcm", "m.dcm", "a.dcm")):
+        path = series / name
+        ds = dcmread(path)
+        ds.ImagePositionPatient[1] = 20 + 0.25 * index
+        ds.save_as(path)
+    root = tmp_path / "cases"
+    with pytest.raises(DicomGeometryError, match="cannot preserve"):
+        import_dicom_series(series, root=root)
+    assert not list(root.rglob("*.nii.gz"))
+
+
+def test_invalid_uid_is_not_reported(
+    series: Path, caplog: pytest.LogCaptureFixture, recwarn: pytest.WarningsRecorder
+) -> None:
+    path = series / "m.dcm"
+    uid = dcmread(path).StudyInstanceUID.encode("ascii")
+    marker = b"PHI_MARKER".ljust(len(uid), b"X")
+    path.write_bytes(path.read_bytes().replace(uid, marker))
+    with caplog.at_level(DEBUG, logger="pydicom"):
+        with pytest.raises(DicomReadError, match="file #2") as exc:
+            load_dicom_series(series)
+    assert "PHI_MARKER" not in str(exc.value)
+    assert "PHI_MARKER" not in caplog.text
+    assert all("PHI_MARKER" not in str(warning.message) for warning in recwarn)

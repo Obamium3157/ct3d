@@ -3,46 +3,32 @@
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
 from typing import Protocol
 
 import numpy as np
 import SimpleITK as sitk
 from numpy.typing import NDArray
-from pydicom import dcmread
+from pydicom import config, dcmread
 from pydicom.dataset import Dataset
 from pydicom.errors import InvalidDicomError
 from pydicom.pixels.utils import pixel_array
-from pydicom.uid import CTImageStorage, MediaStorageDirectoryStorage
+from pydicom.uid import UID, CTImageStorage, MediaStorageDirectoryStorage
 
+from ct3d.core.case import CaseDirectory
 from ct3d.core.models import Volume
+from ct3d.io.anonymize import CT_HEADER_TAGS, anonymize_ct_header
 
 # Absolute tolerances for rounded DICOM decimal strings.
 _POSITION_ATOL_MM = 1e-3
 _DIRECTION_ATOL = 1e-5
-_HEADER_TAGS = [
-    "SOPClassUID",
-    "SeriesInstanceUID",
-    "FrameOfReferenceUID",
-    "Modality",
-    "ImageType",
-    "NumberOfFrames",
-    "BurnedInAnnotation",
-    "Rows",
-    "Columns",
-    "PixelSpacing",
-    "ImageOrientationPatient",
-    "ImagePositionPatient",
-    "AnatomicalOrientationType",
-    "RescaleSlope",
-    "RescaleIntercept",
-    "RescaleType",
-    "MultienergyCTAcquisition",
-]
+# Pydicom's strict-reading setting is process-wide. Serialize our reads while
+# it is active so invalid values raise instead of being logged verbatim.
+_DICOM_READ_LOCK = RLock()
 _READ_ERRORS = (
     AttributeError,
     EOFError,
-    IndexError,
-    KeyError,
+    LookupError,
     OSError,
     TypeError,
     ValueError,
@@ -139,19 +125,31 @@ def _read_slice(path: Path, label: str, ds: Dataset) -> _Slice:
     )
 
 
-def _read_headers(directory: Path) -> list[_Slice]:
+def _list_files(directory: Path) -> list[Path]:
     try:
-        paths = sorted(path for path in directory.iterdir() if path.is_file())
+        return sorted(path for path in directory.iterdir() if path.is_file())
     except OSError:
         raise DicomReadError("Cannot list the DICOM directory") from None
 
+
+def _read_headers(paths: list[Path]) -> list[_Slice]:
     slices: list[_Slice] = []
+    uid_map: dict[UID, UID] = {}
     series_uid = frame_uid = None
     for number, path in enumerate(paths, start=1):
         # A filename or UID can contain identifiers. Report an ordinal instead.
         label = f"DICOM directory file #{number}"
         try:
-            ds = dcmread(path, stop_before_pixels=True, specific_tags=_HEADER_TAGS)
+            with _DICOM_READ_LOCK, config.strict_reading(), path.open("rb") as stream:
+                ds = dcmread(
+                    stream, stop_before_pixels=True, specific_tags=list(CT_HEADER_TAGS)
+                )
+                if (
+                    ds.file_meta.get("MediaStorageSOPClassUID")
+                    == MediaStorageDirectoryStorage
+                ):
+                    continue
+                header = anonymize_ct_header(ds, uid_map)
         except InvalidDicomError:
             if path.suffix.lower() in {".dcm", ".dicom"}:
                 raise DicomReadError(f"{label}: invalid DICOM file") from None
@@ -160,14 +158,9 @@ def _read_headers(directory: Path) -> list[_Slice]:
             raise DicomReadError(f"{label}: cannot read DICOM header") from None
 
         try:
-            if (
-                ds.file_meta.get("MediaStorageSOPClassUID")
-                == MediaStorageDirectoryStorage
-            ):
-                continue
-            uid = ds.get("SeriesInstanceUID")
-            frame = ds.get("FrameOfReferenceUID")
-            if not uid or not uid.is_valid:
+            uid = header.get("SeriesInstanceUID")
+            frame = header.get("FrameOfReferenceUID")
+            if not uid:
                 raise DicomSeriesError(f"{label}: missing or invalid SeriesInstanceUID")
             if not slices:
                 series_uid, frame_uid = uid, frame
@@ -175,7 +168,7 @@ def _read_headers(directory: Path) -> list[_Slice]:
                 raise DicomSeriesError(f"{label}: multiple SeriesInstanceUIDs")
             if frame != frame_uid:
                 raise DicomGeometryError(f"{label}: inconsistent FrameOfReferenceUID")
-            slices.append(_read_slice(path, label, ds))
+            slices.append(_read_slice(path, label, header))
         except DicomSeriesError:
             raise
         except _READ_ERRORS:
@@ -223,7 +216,8 @@ def _sort_slices(slices: list[_Slice]) -> NDArray[np.float64]:
 
 def _read_pixels(item: _Slice) -> NDArray[np.float64]:
     try:
-        stored = pixel_array(item.path)
+        with _DICOM_READ_LOCK, config.strict_reading(), item.path.open("rb") as stream:
+            stored = pixel_array(stream)
     except (
         *_READ_ERRORS,
         InvalidDicomError,
@@ -253,7 +247,11 @@ def load_dicom_series(directory: str | Path) -> Volume:
     Raises DicomGeometryError for invalid geometry, DicomReadError for I/O
     or decoding failures, and DicomSeriesError for unsupported series.
     """
-    slices = _read_headers(Path(directory))
+    return _load_dicom_files(_list_files(Path(directory)))
+
+
+def _load_dicom_files(paths: list[Path]) -> Volume:
+    slices = _read_headers(paths)
     step = _sort_slices(slices)
     first = slices[0]
     # NumPy stores the volume as (z, y, x), SimpleITK geometry uses (x, y, z).
@@ -269,3 +267,36 @@ def load_dicom_series(directory: str | Path) -> Volume:
         tuple(np.column_stack((*first.orientation, step / spacing_z)).ravel())
     )
     return Volume(image)
+
+
+def import_dicom_series(
+    directory: str | Path, *, root: str | Path = "cases"
+) -> CaseDirectory:
+    """Create a pseudonymous case and publish its scalar int16 CT in LPS mm.
+
+    The manifest identifies the published NIfTI run. Sources are read only.
+    Raises DicomSeriesError for invalid or unsupported input, including a
+    grid whose direction the NIfTI writer would change. I/O errors propagate.
+    """
+    paths = _list_files(Path(directory))
+    case = CaseDirectory(root=root)
+
+    def write_volume(workspace: Path) -> None:
+        volume = _load_dicom_files(paths)
+        direction = volume.grid.direction
+        if not np.allclose(
+            direction.T @ direction, np.eye(3), rtol=0, atol=_DIRECTION_ATOL
+        ):
+            raise DicomGeometryError(
+                "The NIfTI writer cannot preserve the non-orthogonal CT grid"
+            )
+        sitk.WriteImage(volume.image, str(workspace / "volume.nii.gz"))
+
+    case.run_stage(
+        "00_input",
+        write_volume,
+        version="1",
+        inputs={f"file_{index}": path for index, path in enumerate(paths, start=1)},
+        parameters={},
+    )
+    return case
