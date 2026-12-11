@@ -1,0 +1,46 @@
+# yaml-language-server: $schema=../schemas/pipeline.schema.json
+schema_version: 1
+default_profile: standard
+profiles:
+  debug:
+    fast: true
+    spacing_mm: 3.0
+    device: auto
+    force_split: false
+    roi_subset: false
+    timeout_seconds: 3600
+  standard:
+    fast: false
+    spacing_mm: 1.5
+    device: auto
+    force_split: true
+    roi_subset: true
+    timeout_seconds: 3600
+  cpu:
+    fast: false
+    spacing_mm: 1.5
+    device: cpu
+    force_split: true
+    roi_subset: true
+    timeout_seconds: 3600
+postprocess:
+  compose:
+    priority: edits
+  connected_components:
+    enabled: false
+    connectivity: 6
+    keep_largest: false
+    min_volume_mm3: 0.0
+  fill_holes:
+    enabled: false
+    max_volume_mm3: null
+  smoothing:
+    enabled: false
+    radius_mm: 0.0
+mesh_smoothing:
+  enabled: false
+  iterations: 5
+  relaxation: 0.3
+mesh_decimation:
+  max_triangles: null
+  max_surface_error_mm: 1.0
