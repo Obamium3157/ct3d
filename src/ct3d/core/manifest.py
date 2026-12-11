@@ -11,11 +11,13 @@ from pydantic import (
     JsonValue,
     ValidationInfo,
     field_validator,
+    model_validator,
 )
 
 CASE_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
 Stage = Literal[
     "00_input",
+    "00_preparation",
     "01_segmentation",
     "02_edits",
     "03_effective",
@@ -23,7 +25,7 @@ Stage = Literal[
     "05_planning",
     "reports",
 ]
-MANIFEST_SCHEMA_VERSION = 1
+MANIFEST_SCHEMA_VERSION = 2
 _Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 _RunID = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 _CaseID = Annotated[str, Field(pattern=CASE_ID_PATTERN)]
@@ -81,10 +83,22 @@ class StageHistory(_ManifestModel):
 
 
 class CaseManifest(_ManifestModel):
-    """Schema version one of the case manifest."""
+    """Schema version two of the case manifest."""
 
     schema_version: Annotated[
         int, Field(ge=MANIFEST_SCHEMA_VERSION, le=MANIFEST_SCHEMA_VERSION)
     ]
     case_id: _CaseID
     stages: dict[Stage, StageHistory]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_v1(cls, data: object) -> object:
+        if isinstance(data, dict):
+            version = data.get("schema_version")
+            if type(version) is int and version == 1:
+                stages = data.get("stages")
+                if isinstance(stages, dict) and "00_preparation" in stages:
+                    raise ValueError("preparation runs require schema version 2")
+                return {**data, "schema_version": MANIFEST_SCHEMA_VERSION}
+        return data

@@ -95,11 +95,11 @@
     }
   },
   "additionalProperties": false,
-  "description": "Schema version one of the case manifest.",
+  "description": "Schema version two of the case manifest.",
   "properties": {
     "schema_version": {
-      "maximum": 1,
-      "minimum": 1,
+      "maximum": 2,
+      "minimum": 2,
       "title": "Schema Version",
       "type": "integer"
     },
@@ -115,6 +115,7 @@
       "propertyNames": {
         "enum": [
           "00_input",
+          "00_preparation",
           "01_segmentation",
           "02_edits",
           "03_effective",
