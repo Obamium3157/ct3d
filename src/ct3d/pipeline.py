@@ -26,7 +26,8 @@ def prepare_working_volume(
 
     ROI bounds are voxel indices (z, y, x) on the uncropped working grid.
     Returns the cached or newly published run directory. Raises ValueError
-    for a missing import or invalid ROI. Image and filesystem errors propagate.
+    for a missing import, invalid ROI or a working grid over the RAM budget.
+    Image and filesystem errors propagate.
     """
     history = case.read_manifest().stages.get("00_input")
     if history is None:
@@ -56,7 +57,7 @@ def prepare_working_volume(
     return case.run_stage(
         "00_preparation",
         write_volume,
-        version="1",
+        version="2",
         inputs={"volume": source},
         parameters=parameters,
         profile=profile,
