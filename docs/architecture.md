@@ -210,7 +210,7 @@ cases/<case_id>/
 ├── 01_segmentation/
 │   ├── auto_labels.nii.gz   # результат модели (неизменяемый)
 │   ├── labels.json          # словарь меток
-│   └── provenance.json      # версия TotalSegmentator, веса, параметры, хэш входа
+   │   └── provenance.json   # модель, версия, веса, параметры, хэш входа
 ├── 02_edits/
 │   └── edits_v001.nrrd      # слой ручных правок (версионируется)
 ├── 03_effective/
@@ -323,17 +323,22 @@ NIfTI, сверяет геометрию с манифестом и восста
 указывает строку и столбец, когда они известны.
 В [`schemas/`](../schemas/) лежат соответствующие схемы для редакторов.
 
-```python
-class Segmenter(Protocol):
-    name: str
-    version: str
-    def segment(self, volume: sitk.Image, structures: list[str]) -> SegmentationResult: ...
+Публичный API `ct3d.segmentation` экспортирует `Segmenter`, `SegmentationResult`
+и `Provenance`. Реализация `Segmenter` предоставляет `name`, `version` и метод
+`segment(volume: sitk.Image, structures: list[str]) -> SegmentationResult`.
+На вход подаётся скалярный 3D-объём int16 в HU и список имён из проектного
+справочника структур. `SegmentationResult.labels` хранит один мультилейбловый
+`LabelMap` с проектными ID и фоновой меткой 0. Геометрия КТ и маски описывается
+в LPS, в мм.
 
-@dataclass
-class SegmentationResult:
-    labels: LabelMap
-    provenance: Provenance   # модель, версия, параметры, хэш входа, время, пик памяти
-```
+`SegmentationResult.provenance` хранит имя и версию модели, отдельно
+версионируемые веса (`weights_version`), фактические параметры в формате JSON,
+SHA-256 входа (`input_sha256`), профиль, длительность в секундах
+(`duration_seconds`) и пиковый объём резидентной RAM процесса модели в байтах
+(`peak_memory_bytes`). Для файлового запуска хэш вычисляется по байтам
+рабочего NIfTI, переданного модели. Для `provenance.json` используется
+`schema_version: 1`. Методы `model_dump_json` и `model_validate_json`
+сериализуют и проверяют эту запись.
 
 **Известные ограничения модели (проверяются спайком):** мелкие сосуды (мезентериальные, почечные, гонадные ветви) в `total` отсутствуют или сегментируются плохо; мочеточники и органы малого таза зависят от версии модели и фазы контраста.
 
