@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated, Protocol
 
 import SimpleITK as sitk
@@ -59,4 +60,12 @@ class Segmenter(Protocol):
         The CT and the result mask use LPS geometry in mm. The returned
         mask uses project label IDs, with 0 reserved for background.
         """
+        ...
+
+
+class CaseSegmenter(Segmenter, Protocol):
+    """A segmenter that publishes labels and provenance in a case run."""
+
+    def segment_case(self, structures: list[str], *, force: bool = False) -> Path:
+        """Publish the prepared case's segmentation and return its run directory."""
         ...

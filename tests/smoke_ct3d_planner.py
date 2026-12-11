@@ -393,11 +393,12 @@ def check_segmentation(widget, directory: Path, image: sitk.Image) -> None:
     assert set(table.displayedSegmentIDs()) == {"1", "20"}
     model = table.model()
     proxy = table.sortFilterProxyModel()
+    bowel_opacity = display.GetSegmentOpacity3D("20")
     row = table.rowForSegmentID("1")
     opacity = proxy.index(row, model.opacityColumn)
     assert proxy.setData(opacity, "0.35", Qt.EditRole)
     assert display.GetSegmentOpacity3D("1") == 0.35
-    assert display.GetSegmentOpacity3D("20") == 1.0
+    assert display.GetSegmentOpacity3D("20") == bowel_opacity
     slicer.app.processEvents()
     eye = table.tableWidget().indexWidget(proxy.index(row, model.visibilityColumn))
     eye.click()

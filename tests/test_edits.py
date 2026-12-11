@@ -117,7 +117,7 @@ def test_compose_uses_priority_and_preserves_input_geometry_and_pixels() -> None
     assert result.names == {1: "first", 256: "manual"}
     assert result.image.GetPixelID() == sitk.sitkInt16
     automatic = compose(auto, edits, ComposeConfig(priority="auto"))
-    assert _values(automatic.image) == [1, 1, 1, 256]
+    assert _values(automatic.image) == [1, 0, 1, 256]
     assert _values(auto.image) == [1, 1, 1, 0]
     assert _values(edits.image) == [-1, 0, 256, 256]
     assert auto.names == {1: "first"}
@@ -188,7 +188,7 @@ def test_edit_versions_roll_back_and_replay_on_new_auto(tmp_path: Path) -> None:
     preferred_auto = postprocess_case(case, config=config)
     assert preferred_auto != effective
     assert _values(sitk.ReadImage(str(preferred_auto / "labels.nii.gz"))) == [
-        1,
+        0,
         0,
         1,
         1,
@@ -260,6 +260,33 @@ def test_postprocess_reads_current_and_legacy_slicer_edits(tmp_path: Path) -> No
     assert {path.name for path in meshes.glob("*.vtp")} == {"label_20.vtp"}
 
 
+@pytest.mark.parametrize("priority", ["auto", "edits"])
+def test_slicer_and_postprocess_keep_fine_grid_edits(tmp_path: Path, priority) -> None:
+    case = CaseDirectory(root=tmp_path)
+    structures = load_structures_config()
+    source = _publish_auto(case, [1, 1, 1, 0], name="aorta") / "auto_labels.nii.gz"
+    original = Grid.from_image(sitk.ReadImage(str(source)))
+    grid = Grid(
+        (1, 1, 7), (*original.spacing[:2], 0.35), original.origin, original.direction
+    )
+    modified = np.array([[[1, 0, 1, 1, 1, 20, 0]]], dtype=np.int16)
+    version = save_case_edits(source, modified, grid, structures)
+    config = load_pipeline_config()
+    config.postprocess.compose.priority = priority
+
+    slicer_labels = load_case_edits(
+        source, grid, structures, config.postprocess.compose, version
+    )
+    effective = postprocess_case(case, config=config)
+    published = sitk.ReadImage(str(effective / "labels.nii.gz"))
+    assert Grid.from_image(published).is_close(
+        grid, position_atol_mm=1e-6, direction_atol=1e-8
+    )
+    assert _values(published) == _values(slicer_labels.image)
+    assert _values(published)[1] == 0
+    assert _values(published)[5] == 20
+
+
 def test_meshes_follow_effective_labels_after_edit_and_restore(tmp_path: Path) -> None:
     case = CaseDirectory(root=tmp_path)
     _publish_auto(case, [1, 0])
@@ -269,11 +296,21 @@ def test_meshes_follow_effective_labels_after_edit_and_restore(tmp_path: Path) -
     assert {path.name for path in original_meshes.glob("*.vtp")} == {"label_1.vtp"}
 
     save_edits(case, LabelMap(_image([0, 2]), {2: "manual"}))
+    with pytest.raises(ValueError, match="stale effective labels"):
+        build_case_meshes(case)
     postprocess_case(case)
     edited_meshes = build_case_meshes(case)
     assert edited_meshes != original_meshes
     assert {path.name for path in edited_meshes.glob("*.vtp")} == {"label_2.vtp"}
 
     restore_edits(case, baseline.name)
+    with pytest.raises(ValueError, match="stale effective labels"):
+        build_case_meshes(case)
     postprocess_case(case)
     assert build_case_meshes(case) == original_meshes
+
+    _publish_auto(case, [0, 1])
+    with pytest.raises(ValueError, match="stale effective labels"):
+        build_case_meshes(case)
+    postprocess_case(case)
+    assert build_case_meshes(case) != original_meshes

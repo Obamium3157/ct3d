@@ -285,3 +285,74 @@ def test_manifest_schema_matches_model() -> None:
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         **CaseManifest.model_json_schema(),
     }
+
+
+def test_failed_manifest_publication_leaves_no_duplicate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = CaseDirectory(root=tmp_path)
+
+    def write(directory: Path) -> None:
+        (directory / "report.txt").write_text("synthetic", encoding="utf-8")
+
+    def fail(_manifest: CaseManifest) -> None:
+        raise OSError("manifest write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case, "_save_manifest", fail)
+        with pytest.raises(OSError, match="manifest write failed"):
+            case.run_stage("reports", write, version="1", inputs={}, parameters={})
+    assert list((case.path / "reports").iterdir()) == []
+    assert not case.read_manifest().stages
+    result = case.run_stage("reports", write, version="1", inputs={}, parameters={})
+    assert list(result.parent.iterdir()) == [result]
+
+
+def test_reopen_recovers_only_interrupted_publications(tmp_path: Path) -> None:
+    case = CaseDirectory(root=tmp_path)
+
+    def write(directory: Path) -> None:
+        (directory / "report.txt").write_text("synthetic", encoding="utf-8")
+
+    published = case.run_stage("reports", write, version="1", inputs={}, parameters={})
+    abandoned = published.with_name("0" * 32)
+    abandoned.mkdir()
+    write(abandoned)
+    untracked = published.with_name("1" * 32)
+    untracked.mkdir()
+    for run in (published, abandoned):
+        run.with_name(f".publishing-{run.name}").touch()
+
+    reopened = CaseDirectory(case.path.name, root=tmp_path)
+    assert set(published.parent.iterdir()) == {published, untracked}
+    assert (
+        reopened.run_stage("reports", write, version="1", inputs={}, parameters={})
+        == published
+    )
+
+
+def test_required_current_run_is_checked_at_publication(tmp_path: Path) -> None:
+    case = CaseDirectory(root=tmp_path)
+
+    def write(directory: Path) -> None:
+        (directory / "synthetic.txt").write_text("synthetic", encoding="utf-8")
+
+    original = case.run_stage("00_input", write, version="1", inputs={}, parameters={})
+
+    def change_upstream(directory: Path) -> None:
+        case.run_stage(
+            "00_input", write, version="1", inputs={}, parameters={}, force=True
+        )
+        write(directory)
+
+    with pytest.raises(ValueError, match="00_input changed"):
+        case.run_stage(
+            "00_preparation",
+            change_upstream,
+            version="1",
+            inputs={},
+            parameters={},
+            required_current={"00_input": original.name},
+        )
+    assert list((case.path / "00_preparation").iterdir()) == []
+    assert "00_preparation" not in case.read_manifest().stages

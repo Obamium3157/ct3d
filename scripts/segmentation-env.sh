@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Shared settings for installation, weight download, and the smoke run.
-
 case "$(uname -s)" in
     MINGW*|MSYS*) pwd_flag=-W; bin_dir=Scripts; exe=.exe ;;
     *) pwd_flag=-P; bin_dir=bin; exe= ;;

@@ -164,12 +164,13 @@ class TotalSegmentator:
         return self._case.run_stage(
             "01_segmentation",
             write_result,
-            version="3",
+            version="4",
             inputs={"volume": source},
             parameters=parameters,
             profile=self._profile,
             force=force,
             cancelled=self._cancelled,
+            required_current={"00_preparation": prepared.run_id},
         )
 
     @staticmethod
@@ -283,7 +284,7 @@ class TotalSegmentator:
                         status = self._run(runner_args, device, output, log, logger)
                         check_cancelled(self._cancelled)
                         if status != _CUDA_OUT_OF_MEMORY or device == "cpu":
-                            report, labels, unknown = self._read_result(
+                            report, labels, unknown, missing = self._read_result(
                                 status, output, reader, mapping, known_sources
                             )
                             break
@@ -296,6 +297,13 @@ class TotalSegmentator:
                     warn("No usable GPU. CPU inference may take longer.")
                 if unknown:
                     warn(f"Skipping unknown model label IDs: {unknown}")
+                if missing:
+                    summary = (
+                        "Empty segmentation; no requested structures detected"
+                        if len(missing) == len(mapping)
+                        else "Requested structures absent from the segmentation"
+                    )
+                    warn(f"{summary}: {', '.join(missing)}")
                 check_cancelled(self._cancelled)
                 logger.info("Completed on %s", report.device)
             except CancelledError:
@@ -323,6 +331,7 @@ class TotalSegmentator:
                     "structures": [name for _, name in mapping.values()],
                     "model_structures": list(mapping),
                     "unknown_model_label_ids": [*unknown],
+                    "missing_structures": [*missing],
                     "task": "total",
                     "settings": self._settings.model_dump(mode="json"),
                     "device": report.device,
@@ -395,7 +404,7 @@ class TotalSegmentator:
         reader: _HeaderReader,
         mapping: dict[str, tuple[int, str]],
         known_sources: set[str],
-    ) -> tuple[_RunReport, LabelMap, list[int]]:
+    ) -> tuple[_RunReport, LabelMap, list[int], list[str]]:
         if status:
             raise SegmentationError(f"TotalSegmentator exited with code {status}")
         try:
@@ -426,14 +435,18 @@ class TotalSegmentator:
                 "TotalSegmentator returned an unexpected mask type or grid"
             )
 
-        # SimpleITK exposes voxels in (z, y, x), with the same axis order on write.
         voxels = sitk.GetArrayViewFromImage(mask)
         lut = np.zeros(256, dtype=np.int16)
-        unknown = []
-        for value in np.unique(voxels):
-            label = int(value)
-            if label != 0 and classes.get(label) not in known_sources:
-                unknown.append(label)
+        present = {
+            int(value) for plane in voxels for value in np.unique(plane) if value != 0
+        }
+        source_names = {classes.get(label) for label in present}
+        missing = [
+            name for source, (_, name) in mapping.items() if source not in source_names
+        ]
+        unknown = sorted(
+            label for label in present if classes.get(label) not in known_sources
+        )
         for label, name in classes.items():
             if name in mapping:
                 lut[label] = mapping[name][0]
@@ -444,6 +457,7 @@ class TotalSegmentator:
             report,
             LabelMap(result, {label: name for label, name in mapping.values()}),
             unknown,
+            missing,
         )
 
 
