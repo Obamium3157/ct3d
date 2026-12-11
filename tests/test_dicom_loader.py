@@ -1,3 +1,5 @@
+import json
+from hashlib import sha256
 from logging import DEBUG
 from pathlib import Path
 
@@ -8,6 +10,7 @@ from pydicom import dcmread
 from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 
+from ct3d.core.case import CaseDirectory
 from ct3d.core.models import Volume
 from ct3d.io.anonymize import anonymize_ct_header
 from ct3d.io.dicom_loader import (
@@ -15,6 +18,7 @@ from ct3d.io.dicom_loader import (
     DicomReadError,
     DicomSeriesError,
     import_dicom_series,
+    load_case_volume,
     load_dicom_series,
 )
 
@@ -227,7 +231,7 @@ def test_import_publishes_only_anonymized_volume(
 
     root = tmp_path / "cases"
     with caplog.at_level(DEBUG, logger="pydicom"):
-        case = import_dicom_series(series, root=root)
+        case = import_dicom_series(series, root=root, profile="debug")
     assert "PHI_MARKER" not in caplog.text
     manifest = case.read_manifest()
     assert manifest.case_id == case.path.name
@@ -239,7 +243,11 @@ def test_import_publishes_only_anonymized_volume(
     run = stage.runs[0]
     assert stage.current == run.run_id
     assert run.outputs == ["volume.nii.gz"]
-    assert set(run.input_hashes) == {"file_1", "file_2", "file_3", "file_4"}
+    assert run.profile == "debug"
+    assert run.input_hashes == {
+        f"file_{index}": sha256(originals[path]).hexdigest()
+        for index, path in enumerate(sorted(originals), start=1)
+    }
     assert "PHI_MARKER" not in manifest.model_dump_json()
     assert ds.SeriesInstanceUID not in manifest.model_dump_json()
     volume_path = case.path / "00_input" / run.run_id / "volume.nii.gz"
@@ -264,6 +272,66 @@ def test_import_publishes_only_anonymized_volume(
     metadata = " ".join(image.GetMetaData(key) for key in image.GetMetaDataKeys())
     assert "PHI_MARKER" not in metadata
     assert ds.SeriesInstanceUID not in metadata
+
+
+def test_case_reload_restores_exact_lps_grid(series: Path, tmp_path: Path) -> None:
+    expected = load_dicom_series(series)
+    root = tmp_path / "cases"
+    case = import_dicom_series(series, root=root, profile="standard")
+    reopened = CaseDirectory(case.path.name, root=root)
+    run = reopened.read_manifest().stages["00_input"].runs[0]
+    assert run.geometry is not None
+    assert run.geometry.to_grid() == expected.grid
+    assert run.profile == "standard"
+
+    volume = load_case_volume(reopened)
+    assert volume.grid == expected.grid
+    assert volume.metadata.case_id == case.path.name
+    assert volume.grid.index_to_physical((2, 1, 3)) == pytest.approx((8, 21.8, -40.8))
+    np.testing.assert_array_equal(
+        sitk.GetArrayFromImage(volume.image), sitk.GetArrayFromImage(expected.image)
+    )
+
+
+def test_case_reload_migrates_v1_manifest(series: Path, tmp_path: Path) -> None:
+    root = tmp_path / "cases"
+    case = import_dicom_series(series, root=root, profile="cpu")
+    manifest_path = case.path / "manifest.json"
+    legacy = json.loads(manifest_path.read_bytes())
+    legacy["schema_version"] = 1
+    record = legacy["stages"]["00_input"]["runs"][0]
+    del record["geometry"]
+    legacy_json = json.dumps(legacy).encode()
+    manifest_path.write_bytes(legacy_json)
+
+    reopened = CaseDirectory(case.path.name, root=root)
+    migrated = reopened.read_manifest()
+    assert migrated.schema_version == 2
+    run = migrated.stages["00_input"].runs[0]
+    assert run.geometry is None
+    assert run.profile == "cpu"
+    assert run.input_hashes == record["input_hashes"]
+    assert run.cache_key == record["cache_key"]
+    assert manifest_path.read_bytes() == legacy_json
+    assert load_case_volume(reopened).grid.index_to_physical(
+        (2, 1, 3)
+    ) == pytest.approx((8, 21.8, -40.8))
+
+
+def test_case_reload_rejects_mismatched_geometry(
+    series: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = import_dicom_series(series, root=tmp_path / "cases")
+    read_image = sitk.ReadImage
+
+    def read_shifted_volume(path: str) -> sitk.Image:
+        image = read_image(path)
+        image.SetOrigin((0, 0, 0))
+        return image
+
+    monkeypatch.setattr(sitk, "ReadImage", read_shifted_volume)
+    with pytest.raises(DicomGeometryError, match="grid differs from the manifest"):
+        load_case_volume(case)
 
 
 def test_dicom_conversion_preserves_hu_and_grid_at_fixed_path(

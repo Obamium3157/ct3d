@@ -89,18 +89,18 @@ report_dir = case.run_stage(
 ## Импорт DICOM в NIfTI
 
 ```python
-import SimpleITK as sitk
+from ct3d.io.dicom_loader import import_dicom_series, load_case_volume
 
-from ct3d.io.dicom_loader import import_dicom_series
-
-case = import_dicom_series("path/to/dicom")
-volume_path = case.path / "00_input" / "volume.nii.gz"
-image = sitk.ReadImage(str(volume_path))
+case = import_dicom_series("path/to/dicom", profile="standard")
+volume = load_case_volume(case)
+image = volume.image
 ```
 
-Файл содержит единый КТ-объём в `int16` HU с исходной физической геометрией
-в пределах точности записи NIfTI. Путь к версии, которую используют этапы
-пайплайна, указан в манифесте кейса.
+В манифесте сохраняются исходные размер, шаг, начало координат и матрица
+направления в LPS (мм), имя переданного профиля и хэши SHA-256 входных файлов.
+`load_case_volume` сверяет геометрию версионированного NIfTI с манифестом и
+восстанавливает исходную точность. Для прямого открытия в другом ПО доступен
+`00_input/volume.nii.gz` с геометрией в пределах точности формата NIfTI.
 
 ## Структура репозитория
 

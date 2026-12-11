@@ -4,6 +4,7 @@ import re
 from pathlib import PureWindowsPath
 from typing import Annotated, Literal
 
+import numpy as np
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -13,6 +14,8 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+
+from .grid import Grid
 
 CASE_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
 Stage = Literal[
@@ -29,6 +32,11 @@ MANIFEST_SCHEMA_VERSION = 2
 _Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 _RunID = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 _CaseID = Annotated[str, Field(pattern=CASE_ID_PATTERN)]
+_PositiveInt = Annotated[int, Field(gt=0)]
+_PositiveFloat = Annotated[float, Field(gt=0)]
+# A manifest-level migration receives decoded JSON arrays as Python lists.
+# Allow tuple conversion for the containers while keeping their elements strict.
+_Vector = Annotated[tuple[float, float, float], Field(strict=False)]
 
 
 class ManifestError(ValueError):
@@ -37,6 +45,41 @@ class ManifestError(ValueError):
 
 class _ManifestModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+class GridMetadata(_ManifestModel):
+    """LPS geometry in mm. Size and spacing use (z, y, x) order."""
+
+    size: Annotated[
+        tuple[_PositiveInt, _PositiveInt, _PositiveInt], Field(strict=False)
+    ]
+    spacing: Annotated[
+        tuple[_PositiveFloat, _PositiveFloat, _PositiveFloat], Field(strict=False)
+    ]
+    origin: _Vector
+    direction: Annotated[tuple[_Vector, _Vector, _Vector], Field(strict=False)]
+
+    @model_validator(mode="after")
+    def _validate_geometry(self) -> "GridMetadata":
+        self.to_grid()
+        return self
+
+    @classmethod
+    def from_grid(cls, grid: Grid) -> "GridMetadata":
+        """Capture a grid in LPS mm, with direction stored as matrix rows."""
+        first, second, third = (
+            (float(row[0]), float(row[1]), float(row[2])) for row in grid.direction
+        )
+        return cls(
+            size=grid.size,
+            spacing=grid.spacing,
+            origin=grid.origin,
+            direction=(first, second, third),
+        )
+
+    def to_grid(self) -> Grid:
+        """Recover the LPS grid in mm. Direction columns are image x, y, z."""
+        return Grid(self.size, self.spacing, self.origin, np.array(self.direction))
 
 
 class StageRun(_ManifestModel):
@@ -49,6 +92,7 @@ class StageRun(_ManifestModel):
     input_hashes: dict[str, _Digest]
     cache_key: _Digest
     outputs: Annotated[list[str], Field(min_length=1)]
+    geometry: GridMetadata | None = None
 
     @field_validator("outputs")
     @classmethod
@@ -83,7 +127,7 @@ class StageHistory(_ManifestModel):
 
 
 class CaseManifest(_ManifestModel):
-    """Schema version two of the case manifest."""
+    """Case manifest v2 with CT geometry and preparation run history."""
 
     schema_version: Annotated[
         int, Field(ge=MANIFEST_SCHEMA_VERSION, le=MANIFEST_SCHEMA_VERSION)
@@ -94,11 +138,13 @@ class CaseManifest(_ManifestModel):
     @model_validator(mode="before")
     @classmethod
     def _migrate_v1(cls, data: object) -> object:
-        if isinstance(data, dict):
-            version = data.get("schema_version")
-            if type(version) is int and version == 1:
-                stages = data.get("stages")
-                if isinstance(stages, dict) and "00_preparation" in stages:
-                    raise ValueError("preparation runs require schema version 2")
-                return {**data, "schema_version": MANIFEST_SCHEMA_VERSION}
+        if (
+            isinstance(data, dict)
+            and type(data.get("schema_version")) is int
+            and data["schema_version"] == 1
+        ):
+            stages = data.get("stages")
+            if isinstance(stages, dict) and "00_preparation" in stages:
+                raise ValueError("preparation runs require schema version 2")
+            return {**data, "schema_version": MANIFEST_SCHEMA_VERSION}
         return data

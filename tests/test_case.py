@@ -7,7 +7,7 @@ from threading import Barrier
 import pytest
 
 from ct3d.core.case import CaseDirectory
-from ct3d.core.manifest import CaseManifest, ManifestError
+from ct3d.core.manifest import MANIFEST_SCHEMA_VERSION, CaseManifest, ManifestError
 
 
 def _write_volume(directory: Path) -> None:
@@ -34,7 +34,7 @@ def test_case_is_initialized_and_reopened(
     }
     manifest = json.loads((case.path / "manifest.json").read_bytes())
     assert manifest == {
-        "schema_version": 2,
+        "schema_version": MANIFEST_SCHEMA_VERSION,
         "case_id": case.path.name,
         "stages": {},
     }
@@ -193,7 +193,13 @@ def test_overlapping_publications(tmp_path: Path, versions: tuple[str, str]) -> 
 def test_unsupported_manifest_is_preserved(tmp_path: Path) -> None:
     case = CaseDirectory("sample", root=tmp_path)
     manifest_path = case.path / "manifest.json"
-    contents = b'{"schema_version": 3, "case_id": "sample", "stages": {}}'
+    contents = json.dumps(
+        {
+            "schema_version": MANIFEST_SCHEMA_VERSION + 1,
+            "case_id": "sample",
+            "stages": {},
+        }
+    ).encode()
     manifest_path.write_bytes(contents)
     with pytest.raises(ManifestError):
         CaseDirectory("sample", root=tmp_path)

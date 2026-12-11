@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import SimpleITK as sitk
@@ -69,6 +71,21 @@ def test_grid_with_nonorthogonal_direction() -> None:
     assert grid.physical_to_index(point) == pytest.approx(
         (2, 0, 4), rel=0, abs=COORDINATE_TOLERANCE
     )
+
+
+def test_grid_comparison_tolerates_only_small_geometry_differences(
+    image: sitk.Image,
+) -> None:
+    grid = Grid.from_image(image)
+
+    def matches(other: Grid) -> bool:
+        return grid.is_close(other, position_atol_mm=1e-3, direction_atol=1e-5)
+
+    assert matches(replace(grid, spacing=(2.500001, 1.25, 0.5)))
+    assert not matches(replace(grid, size=(5, 7, 8)))
+    assert not matches(replace(grid, spacing=(2.5, 0.5, 1.25)))
+    assert not matches(replace(grid, origin=(10.0, -20.0, 30.01)))
+    assert not matches(replace(grid, direction=np.eye(3)))
 
 
 def test_grid_keeps_read_only_direction_snapshot() -> None:
