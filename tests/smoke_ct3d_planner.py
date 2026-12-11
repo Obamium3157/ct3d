@@ -3,6 +3,7 @@
 import traceback
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic, sleep
 from unittest.mock import patch
 
@@ -64,6 +65,39 @@ def choose_edit_version(widget, version: str) -> None:
     QTimer.singleShot(0, select)
     widget.load_edits_button.click()
     wait_for_import(widget)
+
+
+def check_pipeline(widget, source: Path, root: Path) -> None:
+    release = Event()
+    mask = root / "case_example" / "01_segmentation" / "run" / "auto_labels.nii.gz"
+
+    def run_pipeline(path, dicom, output, config, profile, cancelled, progress):
+        assert (path, dicom, output, profile) == (source, False, root, "cpu")
+        assert config.profiles.cpu.device == "cpu"
+        progress("01_segmentation")
+        assert release.wait(5)
+        assert not cancelled.is_set()
+        return mask
+
+    with patch.object(widget.logic, "run_pipeline", side_effect=run_pipeline):
+        with patch("qt.QFileDialog") as dialog:
+            dialog.getOpenFileName.return_value = str(source)
+            dialog.getExistingDirectory.return_value = str(root)
+            widget.pipeline_nifti_button.click()
+            widget.pipeline_profile.setCurrentIndex(
+                widget.pipeline_profile.findText("cpu")
+            )
+            assert widget.pipeline_button.enabled
+            widget.pipeline_button.click()
+        try:
+            assert not widget.pipeline_button.enabled
+            assert widget.cancel_import_button.visible
+            QTimer.singleShot(0, release.set)
+        finally:
+            wait_for_import(widget)
+            release.set()
+        assert widget.pipeline_button.enabled
+        assert str(mask) in widget.pipeline_status.text
 
 
 def check_import(
@@ -359,7 +393,8 @@ def run() -> None:
     assert "CT3D" in module.categories
     slicer.util.selectModule("CT3DPlanner")
     widget = module.widgetRepresentation().self()
-    assert widget.profile_status.text.endswith(f": {profile}")
+    assert widget.pipeline_profile.currentText == profile
+    assert not widget.pipeline_button.enabled
     assert not widget.show_button.enabled
 
     scene = slicer.mrmlScene
@@ -424,6 +459,7 @@ def run() -> None:
             dicom=False,
         )
         check_segmentation(widget, directory, image)
+        check_pipeline(widget, nifti, directory)
 
         previous = widget.volume_selector.currentNode()
         with patch("slicer.util.errorDisplay") as error_display:

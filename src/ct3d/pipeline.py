@@ -1,5 +1,6 @@
-"""File-based preparation of case artifacts."""
+"""File-based processing of case artifacts."""
 
+from collections.abc import Callable
 from concurrent.futures import CancelledError
 from pathlib import Path
 from threading import Event
@@ -21,12 +22,79 @@ from ct3d.core.config import (
 from ct3d.core.grid import Grid
 from ct3d.core.models import LabelMap, Volume, VolumeMetadata
 from ct3d.core.preparation import Roi, prepare_volume
-from ct3d.io.nifti_loader import load_nifti_labels
+from ct3d.io.dicom_loader import import_dicom_series
+from ct3d.io.nifti_loader import load_nifti_labels, load_nifti_volume
 from ct3d.postprocess.merge import UNCHANGED, compose
+from ct3d.segmentation import TotalSegmentator
 
 _VOLUME_FILE = "volume.nii.gz"
 _EDITS_FILE = "edits.nrrd"
 _EDITS_VERSION = "1"
+
+
+def run_pipeline(
+    source: Path,
+    *,
+    dicom: bool,
+    root: Path,
+    config: PipelineConfig,
+    structures: StructuresConfig,
+    profile: Literal["debug", "standard", "cpu"],
+    cancelled: Event,
+    progress: Callable[[str], None],
+) -> Path:
+    """Import CT, prepare the LPS grid in mm and publish automatic segmentation.
+
+    The result is the published auto_labels.nii.gz in a new case under root.
+    Callbacks receive stage names on the calling thread. Raises CancelledError
+    on cancellation. Completed stages remain available if a later stage fails.
+    Input, configuration, segmentation and filesystem errors propagate.
+    """
+
+    def begin(stage: str) -> None:
+        if cancelled.is_set():
+            raise CancelledError
+        progress(stage)
+
+    begin("00_input")
+    if dicom:
+        case = import_dicom_series(source, root=root, profile=profile)
+    else:
+        case = CaseDirectory(root=root)
+
+        def write_input(workspace: Path) -> Grid:
+            volume = load_nifti_volume(source)
+            if cancelled.is_set():
+                raise CancelledError
+            # Strip source metadata before publishing the CT voxels and grid.
+            # SimpleITK's generated metadata methods have no annotations.
+            for key in volume.image.GetMetaDataKeys():  # type: ignore[no-untyped-call]
+                volume.image.EraseMetaData(key)  # type: ignore[no-untyped-call]
+            sitk.WriteImage(volume.image, str(workspace / _VOLUME_FILE))
+            return volume.grid
+
+        case.run_stage(
+            "00_input",
+            write_input,
+            version="1",
+            inputs={"volume": source},
+            parameters={"format": "nifti"},
+            profile=profile,
+        )
+
+    begin("00_preparation")
+    prepare_working_volume(case, config=config, profile=profile)
+
+    begin("01_segmentation")
+    segmenter = TotalSegmentator(
+        case, config=config, ontology=structures, profile=profile, cancelled=cancelled
+    )
+    names = [
+        name
+        for name, item in structures.structures.items()
+        if segmenter.name in item.sources
+    ]
+    return segmenter.segment_case(names) / "auto_labels.nii.gz"
 
 
 def prepare_working_volume(

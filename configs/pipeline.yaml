@@ -8,18 +8,21 @@ profiles:
     device: auto
     force_split: false
     roi_subset: false
+    timeout_seconds: 3600
   standard:
     fast: false
     spacing_mm: 1.5
     device: auto
     force_split: true
     roi_subset: true
+    timeout_seconds: 3600
   cpu:
     fast: false
     spacing_mm: 1.5
     device: cpu
     force_split: true
     roi_subset: true
+    timeout_seconds: 3600
 postprocess:
   compose:
     priority: edits

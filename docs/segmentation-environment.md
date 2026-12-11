@@ -46,6 +46,9 @@ bash Scripts/download-segmentation-weights.sh total_fast
 ```
 
 После загрузки библиотек и весов сегментацию можно запускать офлайн.
+Панель CT3D Planner по умолчанию использует `.venv-seg` и `.totalseg-cache`
+из корня репозитория. При других путях задайте `UV_PROJECT_ENVIRONMENT` и
+`TOTALSEG_HOME_DIR` в окружении, из которого запускается Slicer.
 
 ## Проверочный запуск
 

@@ -95,6 +95,7 @@ class SegmentationProfile(_ConfigModel):
     device: Literal["auto", "cpu", "gpu"]
     force_split: bool
     roi_subset: bool
+    timeout_seconds: _Positive = 3600.0
 
 
 class SegmentationProfiles(_ConfigModel):

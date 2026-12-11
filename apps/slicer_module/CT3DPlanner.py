@@ -1,10 +1,12 @@
 """3D Slicer interface for the CT3D research toolkit."""
 
+from collections.abc import Callable
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from threading import Event
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import qt
 import slicer
@@ -18,6 +20,7 @@ from slicer.util import VTKObservationMixin
 from vtk import vtkCommand, vtkMatrix4x4
 
 if TYPE_CHECKING:
+    from ct3d.core.config import PipelineConfig
     from ct3d.core.grid import Grid
     from ct3d.core.models import Volume
 
@@ -25,6 +28,11 @@ _PIPELINE_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "pipeline.y
 _STRUCTURES_CONFIG = _PIPELINE_CONFIG.with_name("structures.yaml")
 _DISCLAIMER = "Исследовательский и учебный инструмент. Не медицинское изделие."
 _AUTO_SOURCE = "CT3D.AutoLabelsPath"
+_PIPELINE_PHASES = {
+    "00_input": "Импорт КТ в кейс…",
+    "00_preparation": "Подготовка рабочего объёма…",
+    "01_segmentation": "Автоматическая сегментация…",
+}
 
 
 @dataclass
@@ -92,6 +100,31 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
         from ct3d.io.nifti_loader import load_nifti_volume
 
         return load_nifti_volume(path)
+
+    @staticmethod
+    def run_pipeline(
+        source: Path,
+        dicom: bool,
+        root: Path,
+        config: "PipelineConfig",
+        profile: Literal["debug", "standard", "cpu"],
+        cancelled: Event,
+        progress: Callable[[str], None],
+    ) -> Path:
+        """Run the case pipeline from a worker without touching the MRML scene."""
+        from ct3d.core.config import load_structures_config
+        from ct3d.pipeline import run_pipeline
+
+        return run_pipeline(
+            source,
+            dicom=dicom,
+            root=root,
+            config=config,
+            structures=load_structures_config(_STRUCTURES_CONFIG),
+            profile=profile,
+            cancelled=cancelled,
+            progress=progress,
+        )
 
     @staticmethod
     def add_ct_volume(volume: "Volume") -> slicer.vtkMRMLScalarVolumeNode:
@@ -304,6 +337,9 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         ) = None
         self._reference_volume: slicer.vtkMRMLScalarVolumeNode | None = None
         self._save_cancel: Event | None = None
+        self._pipeline_cancel: Event | None = None
+        self._pipeline_events: SimpleQueue[str] = SimpleQueue()
+        self._pipeline_source: tuple[Path, bool] | None = None
         self._loading_edits = False
         self._import_cancelled = False
         super().__init__(parent)
@@ -336,6 +372,31 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         form.addRow(self.save_edits_button, self.load_edits_button)
         self._update_edits_buttons(None)
 
+        self.pipeline_dicom_button = qt.QPushButton("Выбрать DICOM…")
+        self.pipeline_nifti_button = qt.QPushButton("Выбрать NIfTI…")
+        self.pipeline_dicom_button.clicked.connect(
+            lambda: self._choose_pipeline_source(dicom=True)
+        )
+        self.pipeline_nifti_button.clicked.connect(
+            lambda: self._choose_pipeline_source(dicom=False)
+        )
+        form.addRow(self.pipeline_dicom_button, self.pipeline_nifti_button)
+        self.pipeline_source_label = qt.QLabel("Выберите исходную КТ.")
+        self.pipeline_source_label.wordWrap = True
+        self.pipeline_source_label.setTextFormat(qt.Qt.PlainText)
+        form.addRow("Вход конвейера", self.pipeline_source_label)
+        self.pipeline_profile = qt.QComboBox()
+        form.addRow("Профиль сегментации", self.pipeline_profile)
+        self.pipeline_button = qt.QPushButton("Запустить обработку…")
+        self.pipeline_button.clicked.connect(self._start_pipeline)
+        form.addRow(self.pipeline_button)
+        self.pipeline_status = qt.QLabel()
+        self.pipeline_status.wordWrap = True
+        self.pipeline_status.setTextFormat(qt.Qt.PlainText)
+        self.pipeline_status.setTextInteractionFlags(qt.Qt.TextSelectableByMouse)
+        form.addRow(self.pipeline_status)
+        self._pipeline_config = self._load_pipeline_config()
+
         self.import_progress = qt.QProgressBar()
         self.import_progress.setRange(0, 0)
         self.import_progress.setAccessibleName("Импорт")
@@ -365,9 +426,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.segments_table.hide()
         self.layout.addWidget(self.segments_table)
 
-        self.profile_status = qt.QLabel(self._core_status())
-        self.profile_status.wordWrap = True
-        form.addRow(self.profile_status)
+        self._update_pipeline_controls()
         disclaimer = qt.QLabel(_DISCLAIMER)
         disclaimer.wordWrap = True
         form.addRow(disclaimer)
@@ -453,18 +512,68 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         selector.setMRMLScene(slicer.mrmlScene)
         return selector
 
-    @staticmethod
-    def _core_status() -> str:
+    def _load_pipeline_config(self) -> "PipelineConfig | None":
         try:
             from ct3d.core.config import ConfigError, load_pipeline_config
         except ImportError:
-            return "Установите ct3d и его зависимости в Python 3D Slicer."
+            self.pipeline_status.text = (
+                "Установите ct3d и его зависимости в Python 3D Slicer."
+            )
+            return None
 
         try:
             config = load_pipeline_config(_PIPELINE_CONFIG)
         except ConfigError:
-            return "Проверьте конфигурацию CT3D в configs/pipeline.yaml."
-        return f"Профиль CT3D по умолчанию: {config.default_profile}"
+            self.pipeline_status.text = "Проверьте configs/pipeline.yaml."
+            return None
+        self.pipeline_profile.addItems(list(config.profiles.model_dump()))
+        self.pipeline_profile.setCurrentIndex(
+            self.pipeline_profile.findText(config.default_profile)
+        )
+        return config
+
+    def _update_pipeline_controls(self) -> None:
+        ready = self._pipeline_config is not None and self._import is None
+        self.pipeline_dicom_button.enabled = ready
+        self.pipeline_nifti_button.enabled = ready
+        self.pipeline_profile.enabled = ready
+        self.pipeline_button.enabled = ready and self._pipeline_source is not None
+
+    def _choose_pipeline_source(self, *, dicom: bool) -> None:
+        if dicom:
+            path = qt.QFileDialog.getExistingDirectory(self.parent, "Папка DICOM")
+        else:
+            path = qt.QFileDialog.getOpenFileName(
+                self.parent, "Подготовленный КТ-объём", "", "NIfTI (*.nii *.nii.gz)"
+            )
+        if path:
+            self._pipeline_source = (Path(path), dicom)
+            self.pipeline_source_label.text = path
+            self._update_pipeline_controls()
+
+    def _start_pipeline(self) -> None:
+        if not self.pipeline_button.enabled:
+            return
+        directory = qt.QFileDialog.getExistingDirectory(
+            self.parent, "Папка для нового кейса CT3D"
+        )
+        if not directory or self._import is not None:
+            return
+        source, dicom = self._pipeline_source
+        self._pipeline_cancel = Event()
+        self._pipeline_events = SimpleQueue()
+        self.pipeline_status.text = "Запуск обработки…"
+        self._import = self._import_executor.submit(
+            self.logic.run_pipeline,
+            source,
+            dicom,
+            Path(directory),
+            self._pipeline_config,
+            self.pipeline_profile.currentText,
+            self._pipeline_cancel,
+            self._pipeline_events.put,
+        )
+        self._show_import_progress()
 
     def _update_button(self, _node: slicer.vtkMRMLNode | None = None) -> None:
         volume = self.volume_selector.currentNode()
@@ -585,9 +694,12 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._import_cancelled = False
         self.dicom_button.enabled = self.nifti_button.enabled = False
         self._update_button()
+        self._update_pipeline_controls()
         self._update_segmentation_controls()
         self.cancel_import_button.text = (
-            "Отменить сохранение"
+            "Отменить обработку"
+            if self._pipeline_cancel is not None
+            else "Отменить сохранение"
             if self._save_cancel is not None
             else "Отменить импорт"
         )
@@ -600,11 +712,22 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self._import_cancelled = True
             if self._save_cancel is not None:
                 self._save_cancel.set()
+            if self._pipeline_cancel is not None:
+                self._pipeline_cancel.set()
+                self.pipeline_status.text = "Отмена обработки…"
             self._import.cancel()
             self.cancel_import_button.hide()
 
     def _finish_import(self) -> None:
         future = self._import
+        processing = self._pipeline_cancel is not None
+        if processing and not self._import_cancelled:
+            while True:
+                try:
+                    stage = self._pipeline_events.get_nowait()
+                except Empty:
+                    break
+                self.pipeline_status.text = _PIPELINE_PHASES[stage]
         if future is None or not future.done():
             return
         self._import_timer.stop()
@@ -613,13 +736,18 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._reference_volume = None
         saving = self._save_cancel is not None
         self._save_cancel = None
+        self._pipeline_cancel = None
         loading_edits = self._loading_edits
         self._loading_edits = False
         self.import_progress.hide()
         self.cancel_import_button.hide()
         self.dicom_button.enabled = self.nifti_button.enabled = True
         self._update_button()
+        self._update_pipeline_controls()
         self._update_segmentation_controls()
+        if processing:
+            self._finish_pipeline(future)
+            return
         if self._import_cancelled and not saving:
             return
         try:
@@ -682,6 +810,24 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         slicer.util.setSliceViewerLayers(
             background=volume, foreground=None, label=None, fit=True
         )
+
+    def _finish_pipeline(self, future: Future) -> None:
+        try:
+            path = future.result()
+        except CancelledError:
+            self.pipeline_status.text = "Обработка отменена."
+        except (ImportError, ValueError, RuntimeError, OSError) as exc:
+            self.pipeline_status.text = (
+                "Обработка не завершена. Проверьте входную КТ, настройки "
+                "CT3D и доступ на запись в папку кейсов."
+            )
+            if isinstance(exc, RuntimeError):
+                from ct3d.segmentation import SegmentationError
+
+                if isinstance(exc, SegmentationError):
+                    self.pipeline_status.text = f"Ошибка сегментации. {exc}"
+        else:
+            self.pipeline_status.text = f"Результат сохранён\n{path}"
 
     def _finish_segmentation(
         self,
