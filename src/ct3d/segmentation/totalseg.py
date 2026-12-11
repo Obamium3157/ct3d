@@ -361,6 +361,9 @@ class TotalSegmentator:
             TMPDIR=str(workspace),
         )
         logger.info("Starting profile=%s device=%s", self._profile, device)
+        creationflags = 0
+        if sys.platform == "win32":
+            creationflags = subprocess.CREATE_NO_WINDOW
         try:
             with subprocess.Popen(
                 [*arguments, "--device", device],
@@ -369,8 +372,8 @@ class TotalSegmentator:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=log,
-                start_new_session=os.name != "nt",
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                start_new_session=sys.platform != "win32",
+                creationflags=creationflags,
             ) as process:
                 try:
                     timeout = self._settings.timeout_seconds
