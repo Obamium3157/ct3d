@@ -2,11 +2,12 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 import numpy as np
+import pytest
 import SimpleITK as sitk
 
 from ct3d.core.case import CaseDirectory
 from ct3d.core.config import load_pipeline_config
-from ct3d.meshing import SurfaceMesh, mask_to_mesh
+from ct3d.meshing import MeshDecimationError, SurfaceMesh, mask_to_mesh
 from ct3d.pipeline import build_case_meshes
 
 
@@ -88,3 +89,34 @@ def test_mesh_smoothing_publishes_separate_vtp_and_preserves_mask(
     np.testing.assert_array_equal(smoothed.faces, expected.faces)
     np.testing.assert_array_equal(raw.faces, expected.faces)
     assert source.read_bytes() == source_bytes
+
+    smooth_yaml = path.read_text(encoding="utf-8")
+    limited_yaml = smooth_yaml.replace("max_triangles: null", "max_triangles: 30")
+    path.write_text(limited_yaml, encoding="utf-8")
+    capped_config = load_pipeline_config(path)
+    capped_run = build_case_meshes(case, config=capped_config)
+    assert capped_run != smooth_run
+    assert build_case_meshes(case, config=capped_config) == capped_run
+    assert len(_read_vtp(smooth_run / "label_12.vtp").faces) > 30
+    capped = _read_vtp(capped_run / "label_12.vtp")
+    assert len(capped.faces) == 30
+    np.testing.assert_array_equal(
+        _read_vtp(capped_run / "label_12_smoothed.vtp").faces, capped.faces
+    )
+    assert (capped_run / "label_7.vtp").read_bytes() == (
+        raw_run / "label_7.vtp"
+    ).read_bytes()
+
+    path.write_text(
+        limited_yaml.replace("max_surface_error_mm: 1.0", "max_surface_error_mm: 0.0"),
+        encoding="utf-8",
+    )
+    with pytest.raises(MeshDecimationError, match=r"label 12: .*target 30.*0 mm"):
+        build_case_meshes(case, config=load_pipeline_config(path))
+    stage = case.read_manifest().stages["04_meshes"]
+    assert stage.current == capped_run.name
+    assert {directory.name for directory in capped_run.parent.iterdir()} == {
+        raw_run.name,
+        smooth_run.name,
+        capped_run.name,
+    }

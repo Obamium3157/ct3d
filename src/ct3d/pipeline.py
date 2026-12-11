@@ -11,7 +11,7 @@ from ct3d.core.case import CaseDirectory
 from ct3d.core.config import PipelineConfig, SegmentationProfile, load_pipeline_config
 from ct3d.core.models import LabelMap, Volume, VolumeMetadata
 from ct3d.core.preparation import Roi, prepare_volume
-from ct3d.meshing import mask_to_mesh, smooth_mesh
+from ct3d.meshing import MeshDecimationError, decimate_mesh, mask_to_mesh, smooth_mesh
 from ct3d.meshing.vtp import write_vtp
 
 _VOLUME_FILE = "volume.nii.gz"
@@ -78,7 +78,8 @@ def build_case_meshes(
     """Publish VTPs in LPS (x, y, z) mm from the current effective label map.
 
     Returns the cached or newly published run directory. Each foreground label
-    yields an original mesh and, when enabled, a separate smoothed mesh.
+    yields a mesh subject to the configured triangle cap and, when enabled,
+    a separate smoothed mesh. Raises MeshDecimationError if the cap cannot be met.
     Raises ValueError for missing or invalid effective labels or no foreground.
     Image and filesystem errors propagate.
     """
@@ -88,7 +89,8 @@ def build_case_meshes(
     source = case.path / "03_effective" / history.current / _LABELS_FILE
     if config is None:
         config = load_pipeline_config()
-    settings = config.mesh_smoothing
+    smoothing = config.mesh_smoothing
+    decimation = config.mesh_decimation
 
     def write_meshes(workspace: Path) -> None:
         labels = LabelMap(sitk.ReadImage(str(source)), {}).image
@@ -105,21 +107,26 @@ def build_case_meshes(
             mesh = mask_to_mesh(
                 sitk.Equal(labels, label_id)  # type: ignore[no-untyped-call]
             )
+            try:
+                mesh = decimate_mesh(mesh, decimation)
+            except MeshDecimationError as error:
+                raise MeshDecimationError(f"label {label_id}: {error}") from error
             write_vtp(mesh, workspace / f"label_{label_id}.vtp")
-            if settings.enabled:
+            if smoothing.enabled:
                 write_vtp(
-                    smooth_mesh(mesh, settings),
+                    smooth_mesh(mesh, smoothing),
                     workspace / f"label_{label_id}_smoothed.vtp",
                 )
 
     return case.run_stage(
         "04_meshes",
         write_meshes,
-        version="1",
+        version="2",
         inputs={"labels": source},
         parameters={
             "source_run_id": history.current,
-            "mesh_smoothing": settings.model_dump(mode="json"),
+            "mesh_smoothing": smoothing.model_dump(mode="json"),
+            "mesh_decimation": decimation.model_dump(mode="json"),
         },
         force=force,
     )

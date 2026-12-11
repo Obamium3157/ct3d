@@ -151,6 +151,13 @@ class MeshSmoothingConfig(_ConfigModel):
     relaxation: Annotated[float, Field(gt=0, le=0.5)] = 0.3
 
 
+class MeshDecimationConfig(_ConfigModel):
+    """Triangle cap and surface deviation budget for a single mesh."""
+
+    max_triangles: Annotated[int, Field(ge=1)] | None = None
+    max_surface_error_mm: _NonNegative = 1.0
+
+
 class PipelineConfig(_VersionedConfig):
     """Segmentation profiles and shared postprocessing and meshing parameters."""
 
@@ -158,6 +165,7 @@ class PipelineConfig(_VersionedConfig):
     profiles: SegmentationProfiles
     postprocess: PostprocessConfig
     mesh_smoothing: MeshSmoothingConfig = Field(default_factory=MeshSmoothingConfig)
+    mesh_decimation: MeshDecimationConfig = Field(default_factory=MeshDecimationConfig)
 
 
 class _MappingError(MarkedYAMLError):

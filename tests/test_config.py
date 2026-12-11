@@ -29,6 +29,7 @@ def test_repository_configs_load() -> None:
     assert pipeline.profiles.cpu.device == "cpu"
     assert pipeline.postprocess.compose.priority == "edits"
     assert not pipeline.mesh_smoothing.enabled
+    assert pipeline.mesh_decimation.max_triangles is None
 
 
 def test_pipeline_config_without_mesh_smoothing_remains_valid(tmp_path: Path) -> None:
@@ -39,6 +40,7 @@ def test_pipeline_config_without_mesh_smoothing_remains_valid(tmp_path: Path) ->
     )
 
     assert not load_pipeline_config(path).mesh_smoothing.enabled
+    assert load_pipeline_config(path).mesh_decimation.max_triangles is None
 
 
 def test_postprocessing_can_be_enabled_from_yaml(tmp_path: Path) -> None:
@@ -74,6 +76,12 @@ def test_postprocessing_can_be_enabled_from_yaml(tmp_path: Path) -> None:
         ("max_volume_mm3: null", "max_volume_mm3: '5'", r"fill_holes\.max_volume_mm3"),
         ("iterations: 5", "iterations: 0", r"mesh_smoothing\.iterations"),
         ("relaxation: 0.3", "relaxation: 0.6", r"mesh_smoothing\.relaxation"),
+        ("max_triangles: null", "max_triangles: 0", r"mesh_decimation\.max_triangles"),
+        (
+            "max_surface_error_mm: 1.0",
+            "max_surface_error_mm: -0.5",
+            r"mesh_decimation\.max_surface_error_mm",
+        ),
     ],
 )
 def test_pipeline_rejects_invalid_fields(

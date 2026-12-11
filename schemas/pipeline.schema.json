@@ -84,6 +84,33 @@
       "title": "FillHolesConfig",
       "type": "object"
     },
+    "MeshDecimationConfig": {
+      "additionalProperties": false,
+      "description": "Triangle cap and surface deviation budget for a single mesh.",
+      "properties": {
+        "max_triangles": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Triangles"
+        },
+        "max_surface_error_mm": {
+          "default": 1.0,
+          "minimum": 0,
+          "title": "Max Surface Error Mm",
+          "type": "number"
+        }
+      },
+      "title": "MeshDecimationConfig",
+      "type": "object"
+    },
     "MeshSmoothingConfig": {
       "additionalProperties": false,
       "description": "Uniform Laplacian smoothing settings for mesh vertices.",
@@ -247,6 +274,9 @@
     },
     "mesh_smoothing": {
       "$ref": "#/$defs/MeshSmoothingConfig"
+    },
+    "mesh_decimation": {
+      "$ref": "#/$defs/MeshDecimationConfig"
     }
   },
   "required": [

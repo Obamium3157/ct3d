@@ -38,3 +38,6 @@ mesh_smoothing:
   enabled: false
   iterations: 5
   relaxation: 0.3
+mesh_decimation:
+  max_triangles: null
+  max_surface_error_mm: 1.0

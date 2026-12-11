@@ -102,14 +102,19 @@ image = volume.image
 восстанавливает исходную точность. Для прямого открытия в другом ПО доступен
 `00_input/volume.nii.gz` с геометрией в пределах точности формата NIfTI.
 
-## Построение и сглаживание мешей
+## Построение, децимация и сглаживание мешей
 
 Для кейса с опубликованной эффективной маской вызовите
-`build_case_meshes(case)` из `ct3d.pipeline`. Включите
-`mesh_smoothing.enabled` в `configs/pipeline.yaml`, чтобы рядом с
+`build_case_meshes(case)` из `ct3d.pipeline`. Чтобы ограничить число
+треугольников в каждом меше, задайте `mesh_decimation.max_triangles` в
+`configs/pipeline.yaml`. `mesh_decimation.max_surface_error_mm` задаёт допуск
+децимации в миллиметрах. Если оба условия одновременно выполнить не удаётся,
+этап завершится ошибкой без публикации нового запуска.
+
+Включите `mesh_smoothing.enabled` в `configs/pipeline.yaml`, чтобы рядом с
 `label_<id>.vtp` сохранялся `label_<id>_smoothed.vtp`. Там же задаются
 `iterations` и `relaxation`.
-[Формат результатов и настройки](docs/architecture.md#92-сглаживание-и-публикация-мешей).
+[Формат результатов и настройки](docs/architecture.md#92-децимация-сглаживание-и-публикация-мешей).
 
 ## Структура репозитория
 
