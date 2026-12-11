@@ -4,7 +4,7 @@ import os
 import re
 import sys
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Event
@@ -67,6 +67,9 @@ class CaseDirectory:
                         stages={},
                     )
                 )
+            else:
+                for stage in _STAGES:
+                    self._recover_publications(stage, manifest)
 
     @property
     def path(self) -> Path:
@@ -107,6 +110,7 @@ class CaseDirectory:
         profile: str | None = None,
         force: bool = False,
         cancelled: Event | None = None,
+        required_current: Mapping[Stage, str | None] | None = None,
     ) -> Path:
         """Return a published run directory, computing it on a cache miss.
 
@@ -117,6 +121,7 @@ class CaseDirectory:
         Set force to publish a new run for the same key. Invalid stage data
         raises ValueError, and writer and I/O errors propagate. Raises
         CancelledError if stopped before the publication decision under the lock.
+        Required upstream selections must still match when choosing a result.
         """
         check_cancelled(cancelled)
         if stage not in _STAGES or not version:
@@ -132,7 +137,10 @@ class CaseDirectory:
         key = stage_cache_key(stage, version, profile, parameters, input_hashes)
         if not force:
             with self._locked():
-                cached = self._find_cached(self._load_manifest(), stage, key, cancelled)
+                manifest = self._load_manifest()
+                self._recover_publications(stage, manifest)
+                self._require_current(manifest, required_current)
+                cached = self._find_cached(manifest, stage, key, cancelled)
                 if cached is not None:
                     return cached
 
@@ -169,6 +177,8 @@ class CaseDirectory:
             )
             with self._locked():
                 manifest = self._load_manifest()
+                self._recover_publications(stage, manifest)
+                self._require_current(manifest, required_current)
                 if not force:
                     cached = self._find_cached(manifest, stage, key, cancelled)
                     if cached is not None:
@@ -181,9 +191,45 @@ class CaseDirectory:
                 if destination.exists():
                     raise FileExistsError("stage run ID already exists")
                 check_cancelled(cancelled)
-                workspace.rename(destination)
-                self._save_manifest(manifest)
+                marker = stage_dir / f".publishing-{run.run_id}"
+                with marker.open("xb") as stream:
+                    os.fsync(stream.fileno())
+                try:
+                    workspace.rename(destination)
+                    self._save_manifest(manifest)
+                except OSError:
+                    self._recover_publications(stage, self._load_manifest())
+                    raise
+                with suppress(OSError):
+                    marker.unlink()
                 return destination
+
+    @staticmethod
+    def _require_current(
+        manifest: CaseManifest, required: Mapping[Stage, str | None] | None
+    ) -> None:
+        for stage, expected in (required or {}).items():
+            history = manifest.stages.get(stage)
+            if (history.current if history is not None else None) != expected:
+                raise ValueError(f"{stage} changed during processing; retry the stage")
+
+    def _recover_publications(self, stage: Stage, manifest: CaseManifest) -> None:
+        stage_dir = self.path / stage
+        history = manifest.stages.get(stage)
+        published = {run.run_id for run in history.runs} if history else set()
+        for marker in stage_dir.glob(".publishing-*"):
+            run_id = marker.name.removeprefix(".publishing-")
+            if marker.is_symlink() or not marker.is_file():
+                continue
+            if re.fullmatch(r"[a-f0-9]{32}", run_id) is None:
+                continue
+            run = stage_dir / run_id
+            if run_id not in published and run.exists():
+                if not run.is_dir() or run.resolve() != run:
+                    raise OSError("Invalid directory for interrupted stage publication")
+                with TemporaryDirectory(prefix=".pending-", dir=stage_dir) as temporary:
+                    run.rename(Path(temporary) / run_id)
+            marker.unlink()
 
     def _find_cached(
         self, manifest: CaseManifest, stage: Stage, key: str, cancelled: Event | None

@@ -37,7 +37,9 @@ def test_slicer_updates_display_styles_from_yaml(
         "slicer",
         SimpleNamespace(util=SimpleNamespace(getNodesByClass=nodes)),
     )
-    adapter = runpy.run_path(str(_ROOT / "apps/slicer_module/structure_display.py"))
+    adapter = runpy.run_path(
+        str(_ROOT / "apps/slicer_module/structure_display/__init__.py")
+    )
     apply_styles = adapter["apply_structure_styles"]
     yaml = (_ROOT / "configs/structures.yaml").read_text(encoding="utf-8")
     palette = tmp_path / "structures.yaml"

@@ -11,6 +11,7 @@ import SimpleITK as sitk
 from ct3d import pipeline
 from ct3d.core.case import CaseDirectory
 from ct3d.core.config import load_pipeline_config, load_structures_config
+from ct3d.core.preparation import Roi
 from ct3d.io.dicom_loader import DicomReadError
 from ct3d.segmentation import Provenance, SegmentationError, TotalSegmentator, totalseg
 
@@ -43,11 +44,6 @@ def test_pipeline_publishes_case_and_cancels_worker(tmp_path, monkeypatch) -> No
     worker = tmp_path / "fake worker.py"
     worker.write_text(_FAKE_WORKER, encoding="utf-8")
     monkeypatch.setattr(totalseg, "_WORKER", worker)
-    monkeypatch.setattr(
-        pipeline,
-        "TotalSegmentator",
-        partial(TotalSegmentator, python=Path(sys.executable)),
-    )
     source = tmp_path / "synthetic.nii"
     image = sitk.Image([5, 6, 7], sitk.sitkInt16)
     image.SetSpacing((0.6, 0.8, 2.5))
@@ -68,6 +64,7 @@ def test_pipeline_publishes_case_and_cancels_worker(tmp_path, monkeypatch) -> No
         cancelled=cancelled,
         progress=stages.append,
         message=messages.append,
+        segmenter_factory=partial(TotalSegmentator, python=Path(sys.executable)),
     )
 
     mask = run()
@@ -78,7 +75,10 @@ def test_pipeline_publishes_case_and_cancels_worker(tmp_path, monkeypatch) -> No
     assert all(
         history.runs[0].profile == "standard" for history in manifest.stages.values()
     )
-    (warning,) = messages
+    coverage, warning, missing = messages
+    assert coverage.level == "warning"
+    assert "Анатомический охват КТ не проверен" in coverage.text
+    assert "Requested structures absent" in missing.text
     assert warning.level == "warning"
     assert "Retrying on CPU" in warning.text
     log = (case.path / "logs" / "pipeline.log").read_text(encoding="utf-8")
@@ -134,7 +134,8 @@ def test_pipeline_publishes_case_and_cancels_worker(tmp_path, monkeypatch) -> No
     assert list(root.glob("*/01_segmentation/*/auto_labels.nii.gz")) == [mask]
     assert not list(root.glob("*/01_segmentation/.pending-*"))
     assert not list(root.glob("*/.totalseg-*"))
-    assert messages == [warning]
+    assert messages[:3] == [coverage, warning, missing]
+    assert messages[3:] == [coverage]
 
     cancelled.clear()
     worker.write_text("raise SystemExit(4)\n", encoding="utf-8")
@@ -147,6 +148,63 @@ def test_pipeline_publishes_case_and_cancels_worker(tmp_path, monkeypatch) -> No
     assert f"ERROR 01_segmentation: {detail}" in Path(log_path).read_text(
         encoding="utf-8"
     )
+
+
+def test_pipeline_accepts_explicit_roi_and_alternative_segmenter(tmp_path) -> None:
+    class CaseBackend:
+        name = "test_backend"
+        version = "1"
+
+        def __init__(self, case):
+            self.case = case
+
+        def segment(self, volume, structures):
+            raise AssertionError("The pipeline should use the file-based entry point")
+
+        def segment_case(self, structures, *, force=False):
+            assert structures == ["aorta"]
+            history = self.case.read_manifest().stages["00_preparation"]
+            volume = (
+                self.case.path / "00_preparation" / history.current / "volume.nii.gz"
+            )
+
+            def write(directory):
+                prepared = sitk.ReadImage(str(volume))
+                assert prepared.GetSize() == (2, 3, 4)
+                sitk.WriteImage(prepared, str(directory / "auto_labels.nii.gz"))
+
+            return self.case.run_stage(
+                "01_segmentation",
+                write,
+                version=self.version,
+                inputs={"volume": volume},
+                parameters={},
+                force=force,
+            )
+
+    source = tmp_path / "synthetic.nii"
+    image = sitk.Image([9, 9, 9], sitk.sitkInt16)
+    image.SetSpacing((1.5, 1.5, 1.5))
+    sitk.WriteImage(image, str(source))
+    structures = load_structures_config()
+    structures.structures["aorta"].sources["test_backend"] = "external_label"
+    messages = []
+    result = pipeline.run_pipeline(
+        source,
+        dicom=False,
+        root=tmp_path / "cases",
+        config=load_pipeline_config(),
+        structures=structures,
+        profile="standard",
+        cancelled=Event(),
+        progress=lambda _: None,
+        message=messages.append,
+        roi=Roi((1, 1, 1), (4, 3, 2)),
+        segmenter_factory=lambda case, **_: CaseBackend(case),
+    )
+    assert result.is_file()
+    assert result.match("01_segmentation/*/auto_labels.nii.gz")
+    assert not messages
 
 
 @pytest.mark.parametrize("aborted_stage", ["00_input", "00_preparation"])

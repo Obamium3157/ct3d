@@ -52,7 +52,8 @@ import SimpleITK as sitk
 source = sitk.ReadImage(args.i)
 mask = sitk.Image(source.GetSize(), sitk.sitkUInt8)
 mask.CopyInformation(source)
-mask[0, 0, 0] = 77
+if scenario != "empty":
+    mask[0, 0, 0] = 77
 mask[1, 0, 0] = 88
 mask[2, 0, 0] = 222
 mask[0, 1, 0] = 219
@@ -95,6 +96,28 @@ def case(tmp_path: Path) -> CaseDirectory:
 
     case.run_stage("00_input", write_input, version="1", inputs={}, parameters={})
     return case
+
+
+def test_empty_requested_mask_is_reported(
+    case: CaseDirectory, worker: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CT3D_TEST_WORKER", "empty")
+    prepare_working_volume(case, profile="debug")
+    warnings: list[str] = []
+    adapter = TotalSegmentator(
+        case, python=worker, profile="debug", warning=warnings.append
+    )
+    result = adapter.segment_case(["small_bowel"])
+    provenance = Provenance.model_validate_json(
+        (result / "provenance.json").read_bytes()
+    )
+    assert provenance.parameters["missing_structures"] == ["small_bowel"]
+    assert any(
+        "Empty segmentation" in warning and "small_bowel" in warning
+        for warning in warnings
+    )
+    mask = sitk.ReadImage(str(result / "auto_labels.nii.gz"))
+    assert not sitk.GetArrayViewFromImage(mask).any()
 
 
 @pytest.mark.parametrize(

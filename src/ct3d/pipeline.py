@@ -25,24 +25,32 @@ from ct3d.core.config import (
     load_structures_config,
 )
 from ct3d.core.grid import Grid
+from ct3d.core.manifest import Stage, StageHistory
 from ct3d.core.models import LabelMap, Volume, VolumeMetadata
-from ct3d.core.preparation import Roi, prepare_volume
+from ct3d.core.preparation import Roi, prepare_volume, resample_labels
 from ct3d.io.dicom_loader import DicomSeriesError, import_dicom_series
 from ct3d.io.nifti_loader import NiftiReadError, load_nifti_labels, load_nifti_volume
 from ct3d.meshing import MeshDecimationError, decimate_mesh, mask_to_mesh, smooth_mesh
 from ct3d.meshing.vtp import write_vtp
 from ct3d.postprocess import compose, postprocess_labels
-from ct3d.postprocess.merge import UNCHANGED
-from ct3d.postprocess.merge import compose as compose_editor_edits
-from ct3d.segmentation import SegmentationError, TotalSegmentator
+from ct3d.postprocess.compose import UNCHANGED
+from ct3d.segmentation import (
+    CaseSegmenterFactory,
+    SegmentationError,
+    default_case_segmenter,
+)
 
 _VOLUME_FILE = "volume.nii.gz"
 _LABELS_FILE = "labels.nii.gz"
 _EDITS_FILE = "edits.nrrd"
 _NAMES_FILE = "labels.json"
 _EDITS_VERSION = "1"
-# Bump when mesh generation or VTP output changes.
-_MESH_STAGE_VERSION = "3"
+_MESH_STAGE_VERSION = "4"
+
+
+def _selected_run(stages: dict[Stage, StageHistory], stage: Stage) -> str | None:
+    history = stages.get(stage)
+    return history.current if history is not None else None
 
 
 class _LabelNames(BaseModel):
@@ -78,6 +86,8 @@ def run_pipeline(
     cancelled: Event,
     progress: Callable[[str], None],
     message: Callable[[PipelineMessage], None] | None = None,
+    roi: Roi | None = None,
+    segmenter_factory: CaseSegmenterFactory = default_case_segmenter,
 ) -> Path:
     """Import CT, prepare the LPS grid in mm and publish automatic segmentation.
 
@@ -86,6 +96,8 @@ def run_pipeline(
     written to logs/pipeline.log in the case. Raises CancelledError on
     cancellation. Completed stages remain available if a later stage fails.
     Input, configuration, segmentation and filesystem errors propagate.
+    ROI indices are (z, y, x) on the uncropped working grid. An omitted ROI
+    uses the whole input with a diagnostic about unverified anatomical coverage.
     """
     check_cancelled(cancelled)
     case = CaseDirectory(root=root)
@@ -136,12 +148,14 @@ def run_pipeline(
                     cancelled=cancelled,
                 )
             begin("00_preparation")
+            if roi is None:
+                warn("Анатомический охват КТ не проверен. ROI не задана.")
             prepare_working_volume(
-                case, config=config, profile=profile, cancelled=cancelled
+                case, roi, config=config, profile=profile, cancelled=cancelled
             )
 
             begin("01_segmentation")
-            segmenter = TotalSegmentator(
+            segmenter = segmenter_factory(
                 case,
                 config=config,
                 ontology=structures,
@@ -227,6 +241,7 @@ def prepare_working_volume(
         profile=profile,
         force=force,
         cancelled=cancelled,
+        required_current={"00_input": history.current},
     )
 
 
@@ -289,7 +304,6 @@ def save_case_edits(
         check_cancelled(cancelled)
         changes = np.empty_like(modified)
         assigned: set[int] = set()
-        # SimpleITK's NumPy view and the edited map both use (z, y, x).
         for source, target, delta in zip(
             sitk.GetArrayViewFromImage(auto.image), modified, changes, strict=True
         ):
@@ -348,8 +362,27 @@ def load_case_edits(
             raise ValueError("Ожидается NRRD правок с метками int16.")
     except RuntimeError:
         raise ValueError("Не удалось прочитать NRRD правок.") from None
-    auto = load_nifti_labels(auto_path, structures, reference_grid=grid)
-    return compose_editor_edits(auto, edits, config)
+    if not edits.grid.is_close(grid, position_atol_mm=1e-6, direction_atol=1e-8):
+        raise ValueError(
+            "Сетка правок отличается от сетки КТ, на которой их сохранили."
+        )
+    if _present_labels(edits.image) - names.keys() - {UNCHANGED}:
+        raise ValueError("NRRD правок содержит неизвестные метки.")
+    auto = load_nifti_labels(auto_path, structures, reference_grid=edits.grid)
+    result = compose(auto, edits, config)
+    result.names = {
+        label: names[label] for label in sorted(_present_labels(result.image))
+    }
+    return result
+
+
+def _present_labels(image: sitk.Image) -> set[int]:
+    return {
+        int(value)
+        for plane in sitk.GetArrayViewFromImage(image)
+        for value in np.unique(plane)
+        if value != 0
+    }
 
 
 def save_edits(case: CaseDirectory, edits: LabelMap) -> Path:
@@ -426,11 +459,13 @@ def postprocess_case(
     settings = (config or load_pipeline_config()).postprocess.model_copy(deep=True)
     parameters: dict[str, JsonValue] = {
         "postprocess": settings.model_dump(mode="json"),
+        "auto_run_id": run.run_id,
     }
     edit_history = stages.get("02_edits")
     edits_path = None
     edit_names_path = None
     legacy_names: dict[int, str] = {}
+    editor_grid = False
     if edit_history is not None:
         edit_run = next(
             run for run in edit_history.runs if run.run_id == edit_history.current
@@ -438,6 +473,7 @@ def postprocess_case(
         if edit_run.version != _EDITS_VERSION:
             raise ValueError("unsupported manual edit layer version")
         edit_source = case.path / "02_edits" / edit_run.run_id
+        editor_grid = "auto_labels" in edit_run.input_hashes
         edits_path = inputs["edits"] = edit_source / _EDITS_FILE
         if _NAMES_FILE in edit_run.outputs:
             edit_names_path = inputs["edit_names"] = edit_source / _NAMES_FILE
@@ -463,16 +499,16 @@ def postprocess_case(
             if edit_names_path is not None:
                 edit_names = _LabelNames.read(edit_names_path).names
             else:
-                assigned = {
-                    int(value)
-                    for plane in sitk.GetArrayViewFromImage(edits)
-                    for value in np.unique(plane)
-                    if value > 0
-                }
+                assigned = _present_labels(edits) - {UNCHANGED}
                 if assigned - legacy_names.keys():
                     raise ValueError("manual edits contain unknown project IDs")
                 edit_names = {label: legacy_names[label] for label in sorted(assigned)}
-            labels = compose(labels, LabelMap(edits, edit_names), settings.compose)
+            edit_layer = LabelMap(edits, edit_names)
+            if editor_grid and labels.grid != edit_layer.grid:
+                labels = resample_labels(labels, edit_layer.grid)
+            if _present_labels(edits) - edit_names.keys() - {UNCHANGED}:
+                raise ValueError("manual edits contain unknown project IDs")
+            labels = compose(labels, edit_layer, settings.compose)
         result = postprocess_labels(labels, settings)
         sitk.WriteImage(result.image, str(workspace / _LABELS_FILE))
         if edits_path is None:
@@ -487,11 +523,15 @@ def postprocess_case(
     return case.run_stage(
         "03_effective",
         write_labels,
-        version="2",
+        version="3",
         inputs=inputs,
         parameters=parameters,
         profile=run.profile,
         force=force,
+        required_current={
+            "01_segmentation": run.run_id,
+            "02_edits": _selected_run(stages, "02_edits"),
+        },
     )
 
 
@@ -511,10 +551,19 @@ def build_case_meshes(
     Raises ValueError for missing or invalid effective labels or no foreground.
     Image and filesystem errors propagate.
     """
-    history = case.read_manifest().stages.get("03_effective")
+    stages = case.read_manifest().stages
+    history = stages.get("03_effective")
     if history is None:
         raise ValueError("publish effective labels before building meshes")
-    source = case.path / "03_effective" / history.current / _LABELS_FILE
+    effective = next(run for run in history.runs if run.run_id == history.current)
+    auto_id = _selected_run(stages, "01_segmentation")
+    edit_id = _selected_run(stages, "02_edits")
+    if (
+        effective.parameters.get("auto_run_id") != auto_id
+        or effective.parameters.get("edit_run_id") != edit_id
+    ):
+        raise ValueError("stale effective labels: run postprocess_case before meshing")
+    source = case.path / "03_effective" / effective.run_id / _LABELS_FILE
     if config is None:
         config = load_pipeline_config()
     smoothing = config.mesh_smoothing
@@ -557,4 +606,9 @@ def build_case_meshes(
             "mesh_decimation": decimation.model_dump(mode="json"),
         },
         force=force,
+        required_current={
+            "01_segmentation": auto_id,
+            "02_edits": edit_id,
+            "03_effective": effective.run_id,
+        },
     )
