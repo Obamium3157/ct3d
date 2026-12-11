@@ -4,22 +4,28 @@ import json
 from collections.abc import Mapping
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 
 from pydantic import JsonValue
 
+from .cancellation import check_cancelled
 from .manifest import Stage
 
 
-def hash_inputs(inputs: Mapping[str, Path]) -> dict[str, str]:
-    """Hash input files by logical name in bounded memory. I/O errors raise OSError."""
+def hash_inputs(
+    inputs: Mapping[str, Path], *, cancelled: Event | None = None
+) -> dict[str, str]:
+    """Hash inputs in bounded memory. Raises OSError or CancelledError."""
     hashes = {}
     for name, path in inputs.items():
+        check_cancelled(cancelled)
         digest = sha256()
         try:
             if not path.is_file():
                 raise OSError
             with path.open("rb") as stream:
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    check_cancelled(cancelled)
                     digest.update(block)
         except OSError:
             raise OSError("cannot read a stage input") from None

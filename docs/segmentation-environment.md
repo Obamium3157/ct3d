@@ -13,6 +13,12 @@ Python 3.11 в lock-файле соответствуют этим двум пл
 
 ## Установка
 
+Запускайте команды из корня репозитория. На Windows используйте Git Bash,
+на Linux — Bash. Общие настройки установки, загрузки весов и проверочного
+запуска находятся в [`scripts/segmentation-env.sh`](../scripts/segmentation-env.sh).
+По умолчанию скрипты используют `.venv-seg` и `.totalseg-cache` в корне
+репозитория. Относительные пути отсчитываются от корня репозитория.
+
 Выберите `cuda` для NVIDIA с драйвером, совместимым с CUDA 12.8, или `cpu` для
 сборки без CUDA. Из корня репозитория выполните команды для вашей оболочки.
 
@@ -23,23 +29,27 @@ uv sync --project segmentation --locked --extra cuda
 ```
 
 ```bash
-export UV_PROJECT_ENVIRONMENT="$PWD/.venv-seg"
-export TOTALSEG_HOME_DIR="$PWD/.totalseg-cache"
-uv sync --project segmentation --locked --extra cuda
+bash scripts/install-segmentation.sh cuda
 ```
 
 ## Подготовка весов
 
-Для `standard` и `cpu` загрузите модели задачи `total` отдельной командой.
-Для `debug` передайте `total_fast`. Команда берёт веса из релиза
-`v2.0.0-weights` и сохраняет их в кэш.
+Скрипт отключает отправку статистики использования и загружает веса в
+локальный кэш. Для проверочного запуска `--fast` используется `Dataset297` (3 мм).
+Команда `total_fast` также загружает `Dataset298` (6 мм) для предварительной
+обрезки. Для обычного профиля передайте `total`. В закреплённой версии оба
+набора берутся из релиза `v2.0.0-weights`.
 
 ```bash
-uv run --project segmentation --locked --no-sync totalseg_download_weights --task total
+bash scripts/download-segmentation-weights.sh total_fast
 ```
 
+После загрузки библиотек и весов сегментацию можно запускать офлайн.
+Панель CT3D Planner по умолчанию использует `.venv-seg` и `.totalseg-cache`
+из корня репозитория.
+
 При отсутствии нужного набора весов процесс завершится с ошибкой и укажет ID
-набора в логе. После установки окружения и загрузки весов расчёт работает офлайн.
+набора в логе.
 
 ## Запуск из ядра
 
@@ -67,3 +77,15 @@ result_dir = TotalSegmentator(case, profile="debug").segment_case(["aorta"])
 новый расчёт вместо чтения кэша. Профиль `cpu` выбирает CPU сразу.
 `debug` использует быструю модель 3 мм. `standard` и `cpu` используют модель
 1,5 мм с разбиением объёма и ROI по выбранным структурам.
+
+## Проверочный запуск
+
+```bash
+bash scripts/check-segmentation.sh /path/to/example_ct_sm.nii.gz
+```
+
+Если PyTorch видит CUDA, скрипт сначала проверяет GPU. Затем он скрывает GPU
+для одного процесса, применив настройку из `scripts/segmentation-env.sh`, и
+проверяет переход на CPU. Для каждой маски скрипт проверяет непустые метки,
+совпадение геометрии с входом и поле `device` в отчёте. Результаты сохраняются в
+новой папке `smoke.*` внутри `TOTALSEG_HOME_DIR`.

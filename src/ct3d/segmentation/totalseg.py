@@ -8,8 +8,10 @@ import signal
 import subprocess
 import sys
 from collections.abc import Callable
+from concurrent.futures import CancelledError
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic
 from typing import Literal, Protocol, TextIO
 from uuid import uuid4
@@ -19,6 +21,7 @@ import SimpleITK as sitk
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from ct3d.core.cache import hash_inputs
+from ct3d.core.cancellation import check_cancelled
 from ct3d.core.case import CaseDirectory
 from ct3d.core.config import (
     PipelineConfig,
@@ -72,24 +75,27 @@ class TotalSegmentator:
         profile: Literal["debug", "standard", "cpu"] | None = None,
         python: Path | None = None,
         weights_dir: Path | None = None,
+        cancelled: Event | None = None,
+        warning: Callable[[str], None] | None = None,
     ) -> None:
         self._case = case
+        self._cancelled = cancelled
+        self._warning = warning
         config = config if config is not None else load_pipeline_config()
         self._ontology = ontology if ontology is not None else load_structures_config()
         self._profile = profile if profile is not None else config.default_profile
         self._settings: SegmentationProfile = getattr(config.profiles, self._profile)
-        default_env = _PROJECT_ROOT / ".venv-seg"
-        environment = Path(os.environ.get("UV_PROJECT_ENVIRONMENT", default_env))
+        environment = _PROJECT_ROOT / os.environ.get(
+            "UV_PROJECT_ENVIRONMENT", ".venv-seg"
+        )
         executable = "Scripts/python.exe" if os.name == "nt" else "bin/python"
         # Preserve the venv launcher on Linux, where python is usually a symlink.
         self._python = (
             python if python is not None else environment / executable
         ).absolute()
-        cache = Path(
-            os.environ.get("TOTALSEG_HOME_DIR", _PROJECT_ROOT / ".totalseg-cache")
-        )
-        default_weights = Path(
-            os.environ.get("TOTALSEG_WEIGHTS_PATH", cache / "nnunet" / "results")
+        cache = _PROJECT_ROOT / os.environ.get("TOTALSEG_HOME_DIR", ".totalseg-cache")
+        default_weights = _PROJECT_ROOT / os.environ.get(
+            "TOTALSEG_WEIGHTS_PATH", cache / "nnunet" / "results"
         )
         self._weights_dir = (
             weights_dir if weights_dir is not None else default_weights
@@ -100,7 +106,9 @@ class TotalSegmentator:
 
         Raises ValueError for invalid volume geometry or type and
         SegmentationError for invalid structures or a failed model run.
+        Raises CancelledError on cancellation.
         """
+        check_cancelled(self._cancelled)
         Volume(volume)
         mapping = self._mapping(structures)
         with TemporaryDirectory(prefix=".totalseg-", dir=self._case.path) as temporary:
@@ -117,8 +125,9 @@ class TotalSegmentator:
 
         Returns the directory of a cached or new run. Raises SegmentationError
         when the prepared CT is missing, the profile differs, or inference or
-        mask serialization fails.
+        mask serialization fails. Raises CancelledError on cancellation.
         """
+        check_cancelled(self._cancelled)
         history = self._case.read_manifest().stages.get("00_preparation")
         if history is None:
             raise SegmentationError("Prepare the working CT before segmentation")
@@ -141,6 +150,7 @@ class TotalSegmentator:
 
         def write_result(workspace: Path) -> Grid:
             result = self._segment_file(source, mapping, known_sources)
+            check_cancelled(self._cancelled)
             grid = self._write_labels(result.labels, workspace / "auto_labels.nii.gz")
             (workspace / "labels.json").write_text(
                 json.dumps({"schema_version": 1, "names": result.labels.names}),
@@ -159,6 +169,7 @@ class TotalSegmentator:
             parameters=parameters,
             profile=self._profile,
             force=force,
+            cancelled=self._cancelled,
         )
 
     @staticmethod
@@ -215,6 +226,7 @@ class TotalSegmentator:
         mapping: dict[str, tuple[int, str]],
         known_sources: set[str],
     ) -> SegmentationResult:
+        check_cancelled(self._cancelled)
         started = monotonic()
         log_path = self._case.path / "logs" / f"totalseg-{uuid4().hex}.log"
         logger = logging.Logger(__name__)
@@ -227,6 +239,12 @@ class TotalSegmentator:
                 logging.Formatter("%(asctime)s %(levelname)s %(message)s")
             )
             logger.addHandler(handler)
+
+            def warn(message: str) -> None:
+                logger.warning("%s", message)
+                if self._warning is not None:
+                    self._warning(message)
+
             reader_factory: Callable[[], _HeaderReader] = sitk.ImageFileReader
             reader = reader_factory()
             reader.SetFileName(str(source))
@@ -234,7 +252,9 @@ class TotalSegmentator:
             device = "cpu" if self._settings.device == "cpu" else "gpu"
             try:
                 reader.ReadImageInformation()
-                input_hash = hash_inputs({"volume": source})["volume"]
+                input_hash = hash_inputs({"volume": source}, cancelled=self._cancelled)[
+                    "volume"
+                ]
                 runner_args = [
                     str(self._python),
                     "-I",
@@ -261,22 +281,26 @@ class TotalSegmentator:
                     with TemporaryDirectory(dir=workspace) as attempt:
                         output = Path(attempt)
                         status = self._run(runner_args, device, output, log, logger)
+                        check_cancelled(self._cancelled)
                         if status != _CUDA_OUT_OF_MEMORY or device == "cpu":
                             report, labels, unknown = self._read_result(
                                 status, output, reader, mapping, known_sources
                             )
                             break
-                    logger.warning(
-                        "GPU ran out of memory (exit %d). Retrying on CPU. "
-                        "This may take longer.",
-                        status,
+                    warn(
+                        f"GPU ran out of memory (exit {status}). Retrying on CPU. "
+                        "This may take longer."
                     )
                     device = "cpu"
                 if device == "gpu" and report.device == "cpu":
-                    logger.warning("No usable GPU. CPU inference may take longer.")
+                    warn("No usable GPU. CPU inference may take longer.")
                 if unknown:
-                    logger.warning("Skipping unknown model label IDs: %s", unknown)
+                    warn(f"Skipping unknown model label IDs: {unknown}")
+                check_cancelled(self._cancelled)
                 logger.info("Completed on %s", report.device)
+            except CancelledError:
+                logger.info("TotalSegmentator cancelled")
+                raise
             except (OSError, RuntimeError, ValueError) as error:
                 message = (
                     str(error)
@@ -318,6 +342,7 @@ class TotalSegmentator:
         log: TextIO,
         logger: logging.Logger,
     ) -> int:
+        check_cancelled(self._cancelled)
         env = os.environ.copy()
         env.update(
             TOTALSEG_HOME_DIR=str(workspace / "config"),
@@ -336,9 +361,20 @@ class TotalSegmentator:
                 stdout=subprocess.DEVNULL,
                 stderr=log,
                 start_new_session=os.name != "nt",
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             ) as process:
                 try:
-                    return process.wait(timeout=self._settings.timeout_seconds)
+                    timeout = self._settings.timeout_seconds
+                    if self._cancelled is None:
+                        return process.wait(timeout=timeout)
+                    deadline = monotonic() + timeout
+                    while (remaining := deadline - monotonic()) > 0:
+                        check_cancelled(self._cancelled)
+                        try:
+                            return process.wait(timeout=min(remaining, 0.2))
+                        except subprocess.TimeoutExpired:
+                            continue
+                    raise subprocess.TimeoutExpired(process.args, timeout)
                 except BaseException:
                     _stop_process_tree(process)
                     raise
@@ -413,15 +449,26 @@ class TotalSegmentator:
 
 def _stop_process_tree(process: subprocess.Popen[bytes]) -> None:
     if sys.platform == "win32":
-        stopped = subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-            capture_output=True,
-            check=False,
-        )
+        try:
+            stopped = subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                check=False,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            if process.poll() is None:
+                process.kill()
+            raise SegmentationError(
+                "Cannot stop the TotalSegmentator process tree"
+            ) from error
         if stopped.returncode and process.poll() is None:
             process.kill()
+            raise SegmentationError("Cannot stop the TotalSegmentator process tree")
     else:
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+    process.wait()

@@ -7,12 +7,14 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Event
 from typing import get_args
 from uuid import uuid4
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from .cache import hash_inputs, stage_cache_key
+from .cancellation import check_cancelled
 from .grid import Grid
 from .manifest import (
     CASE_ID_PATTERN,
@@ -104,6 +106,7 @@ class CaseDirectory:
         parameters: dict[str, JsonValue],
         profile: str | None = None,
         force: bool = False,
+        cancelled: Event | None = None,
     ) -> Path:
         """Return a published run directory, computing it on a cache miss.
 
@@ -112,8 +115,10 @@ class CaseDirectory:
         only anonymized artifacts into the supplied temporary directory. It
         may return the primary output's Grid in LPS mm for the manifest.
         Set force to publish a new run for the same key. Invalid stage data
-        raises ValueError, and writer and I/O errors propagate.
+        raises ValueError, and writer and I/O errors propagate. Raises
+        CancelledError if stopped before the publication decision under the lock.
         """
+        check_cancelled(cancelled)
         if stage not in _STAGES or not version:
             raise ValueError("expected a known stage and nonempty stage version")
         input_paths = {name: path.resolve() for name, path in inputs.items()}
@@ -122,21 +127,24 @@ class CaseDirectory:
             not path.is_relative_to(case_path) for path in input_paths.values()
         ):
             raise ValueError("stage inputs must be files inside the case")
-        input_hashes = hash_inputs(input_paths)
+        input_hashes = hash_inputs(input_paths, cancelled=cancelled)
         parameters = _PARAMETERS.validate_python(parameters, strict=True)
         key = stage_cache_key(stage, version, profile, parameters, input_hashes)
         if not force:
             with self._locked():
-                cached = self._find_cached(self._load_manifest(), stage, key)
+                cached = self._find_cached(self._load_manifest(), stage, key, cancelled)
                 if cached is not None:
                     return cached
 
         stage_dir = self.path / stage
         with TemporaryDirectory(prefix=".pending-", dir=stage_dir) as temporary:
             workspace = Path(temporary)
+            check_cancelled(cancelled)
             grid = writer(workspace)
+            check_cancelled(cancelled)
             outputs = []
             for path in workspace.rglob("*"):
+                check_cancelled(cancelled)
                 if path.is_symlink() or path.resolve() != path:
                     raise ValueError("stage outputs must not contain links")
                 if path.is_dir():
@@ -146,7 +154,7 @@ class CaseDirectory:
                 with path.open("rb+") as stream:
                     os.fsync(stream.fileno())
                 outputs.append(path.relative_to(workspace).as_posix())
-            if hash_inputs(input_paths) != input_hashes:
+            if hash_inputs(input_paths, cancelled=cancelled) != input_hashes:
                 raise ValueError("stage inputs changed during execution")
 
             run = StageRun(
@@ -162,7 +170,7 @@ class CaseDirectory:
             with self._locked():
                 manifest = self._load_manifest()
                 if not force:
-                    cached = self._find_cached(manifest, stage, key)
+                    cached = self._find_cached(manifest, stage, key, cancelled)
                     if cached is not None:
                         return cached
                 previous = manifest.stages.get(stage)
@@ -172,13 +180,15 @@ class CaseDirectory:
                 destination = stage_dir / run.run_id
                 if destination.exists():
                     raise FileExistsError("stage run ID already exists")
+                check_cancelled(cancelled)
                 workspace.rename(destination)
                 self._save_manifest(manifest)
                 return destination
 
     def _find_cached(
-        self, manifest: CaseManifest, stage: Stage, key: str
+        self, manifest: CaseManifest, stage: Stage, key: str, cancelled: Event | None
     ) -> Path | None:
+        check_cancelled(cancelled)
         history = manifest.stages.get(stage)
         if history is None:
             return None
@@ -187,6 +197,7 @@ class CaseDirectory:
                 continue
             directory = self.path / stage / run.run_id
             if all((directory / output).is_file() for output in run.outputs):
+                check_cancelled(cancelled)
                 if history.current != run.run_id:
                     history.current = run.run_id
                     self._save_manifest(manifest)

@@ -1,8 +1,8 @@
 import json
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 
@@ -166,6 +166,46 @@ def test_failed_manifest_replace_preserves_current_run(
         "00_input", _write_volume, version="2", inputs={}, parameters={}
     )
     assert case.read_manifest().stages["00_input"].current == retried.name
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_cancel_before_publication_preserves_current_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force: bool
+) -> None:
+    case = CaseDirectory(root=tmp_path)
+    original = case.run_stage(
+        "00_input", _write_volume, version="1", inputs={}, parameters={}
+    )
+    current = case.run_stage(
+        "00_input", _write_volume, version="2", inputs={}, parameters={}
+    )
+    manifest_path = case.path / "manifest.json"
+    before = manifest_path.read_bytes()
+    cancelled = Event()
+    load = case._load_manifest
+
+    def signal_during_publication():
+        cancelled.set()
+        return load()
+
+    def writer(workspace: Path) -> None:
+        assert force, "a cache hit must not call the writer"
+        _write_volume(workspace)
+
+    monkeypatch.setattr(case, "_load_manifest", signal_during_publication)
+    with pytest.raises(CancelledError):
+        case.run_stage(
+            "00_input",
+            writer,
+            version="1",
+            inputs={},
+            parameters={},
+            force=force,
+            cancelled=cancelled,
+        )
+
+    assert manifest_path.read_bytes() == before
+    assert set(original.parent.iterdir()) == {original, current}
 
 
 @pytest.mark.parametrize("versions", [("1", "2"), ("1", "1")])

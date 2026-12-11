@@ -5,9 +5,8 @@ import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from shutil import copyfileobj
 from tempfile import TemporaryDirectory
-from threading import RLock
+from threading import Event, RLock
 from typing import Protocol
 
 import numpy as np
@@ -19,6 +18,7 @@ from pydicom.errors import InvalidDicomError
 from pydicom.pixels.utils import pixel_array
 from pydicom.uid import UID, CTImageStorage, MediaStorageDirectoryStorage
 
+from ct3d.core.cancellation import check_cancelled
 from ct3d.core.case import CaseDirectory
 from ct3d.core.grid import Grid, _ImageGetters
 from ct3d.core.models import Volume, VolumeMetadata
@@ -145,11 +145,12 @@ def _list_files(directory: Path) -> list[Path]:
         raise DicomReadError("Cannot list the DICOM directory") from None
 
 
-def _read_headers(paths: list[Path]) -> list[_Slice]:
+def _read_headers(paths: list[Path], cancelled: Event | None) -> list[_Slice]:
     slices: list[_Slice] = []
     uid_map: dict[UID, UID] = {}
     series_uid = frame_uid = None
     for number, path in enumerate(paths, start=1):
+        check_cancelled(cancelled)
         # A filename or UID can contain identifiers. Report an ordinal instead.
         label = f"DICOM directory file #{number}"
         try:
@@ -250,7 +251,9 @@ def _read_pixels(item: _Slice) -> NDArray[np.float64]:
     return hu
 
 
-def load_dicom_series(directory: str | Path) -> Volume:
+def load_dicom_series(
+    directory: str | Path, *, cancelled: Event | None = None
+) -> Volume:
     """Load one classic single-frame CT series from files in a directory.
 
     Returns a Volume with a scalar 3D SimpleITK image and its Grid in LPS mm.
@@ -258,19 +261,24 @@ def load_dicom_series(directory: str | Path) -> Volume:
     integer for int16 storage. Source tags and UIDs are omitted from the result.
 
     Raises DicomGeometryError for invalid geometry, DicomReadError for I/O
-    or decoding failures, and DicomSeriesError for unsupported series.
+    or decoding failures, DicomSeriesError for unsupported series and
+    CancelledError on cancellation.
     """
-    return _load_dicom_files(_list_files(Path(directory)))
+    check_cancelled(cancelled)
+    return _load_dicom_files(_list_files(Path(directory)), cancelled)
 
 
-def _load_dicom_files(paths: list[Path]) -> Volume:
-    slices = _read_headers(paths)
+def _load_dicom_files(paths: list[Path], cancelled: Event | None) -> Volume:
+    slices = _read_headers(paths, cancelled)
+    check_cancelled(cancelled)
     step = _sort_slices(slices)
     first = slices[0]
     # NumPy stores the volume as (z, y, x), SimpleITK geometry uses (x, y, z).
     voxels = np.empty((len(slices), *first.shape), dtype=np.int16)
     for index, item in enumerate(slices):
+        check_cancelled(cancelled)
         voxels[index] = _read_pixels(item)
+    check_cancelled(cancelled)
     image = sitk.GetImageFromArray(voxels)
     geometry: _ImageGeometrySetters = image
     spacing_z = float(np.linalg.norm(step))
@@ -325,21 +333,36 @@ def _write_nifti(volume: Volume, path: Path) -> Grid:
 
 
 def import_dicom_series(
-    directory: str | Path, *, root: str | Path = "cases", profile: str | None = None
+    directory: str | Path,
+    *,
+    root: str | Path = "cases",
+    profile: str | None = None,
+    case: CaseDirectory | None = None,
+    cancelled: Event | None = None,
 ) -> CaseDirectory:
-    """Create a pseudonymous case and publish its scalar int16 CT in LPS mm.
+    """Publish scalar int16 CT in LPS mm in a new or preinitialized empty case.
 
     The manifest identifies the published NIfTI run. A copy of the imported
     volume is also available at 00_input/volume.nii.gz. Sources are read only.
     The optional processing profile is recorded as provenance for this run.
+    When `case` is absent, a new pseudonymous case is created under `root`.
     Raises DicomSeriesError for invalid or unsupported input, including a
-    grid whose direction the NIfTI writer would change. I/O errors propagate.
+    grid whose direction the NIfTI writer would change, and ValueError for
+    a case that already has published stages. I/O errors propagate.
+    Raises CancelledError on cancellation. A run already published in
+    the manifest remains available if cancellation interrupts the copy.
     """
+    check_cancelled(cancelled)
     paths = _list_files(Path(directory))
-    case = CaseDirectory(root=root)
+    if case is None:
+        case = CaseDirectory(root=root)
+    elif case.read_manifest().stages:
+        raise ValueError("DICOM import requires a case without published stages")
 
     def write_volume(workspace: Path) -> Grid:
-        return _write_nifti(_load_dicom_files(paths), workspace / _VOLUME_FILENAME)
+        volume = _load_dicom_files(paths, cancelled)
+        check_cancelled(cancelled)
+        return _write_nifti(volume, workspace / _VOLUME_FILENAME)
 
     run_directory = case.run_stage(
         "00_input",
@@ -348,8 +371,10 @@ def import_dicom_series(
         inputs={f"file_{index}": path for index, path in enumerate(paths, start=1)},
         parameters={},
         profile=profile,
+        cancelled=cancelled,
     )
     input_directory = run_directory.parent
+    check_cancelled(cancelled)
     # Install the copy in the fresh case only after it has been fully written.
     with TemporaryDirectory(prefix=".volume-", dir=input_directory) as temporary:
         temporary_volume = Path(temporary) / _VOLUME_FILENAME
@@ -357,9 +382,12 @@ def import_dicom_series(
             (run_directory / _VOLUME_FILENAME).open("rb") as source,
             temporary_volume.open("wb") as destination,
         ):
-            copyfileobj(source, destination)
+            while block := source.read(1024 * 1024):
+                check_cancelled(cancelled)
+                destination.write(block)
             destination.flush()
             os.fsync(destination.fileno())
+        check_cancelled(cancelled)
         temporary_volume.rename(input_directory / _VOLUME_FILENAME)
     return case
 
