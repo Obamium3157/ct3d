@@ -519,6 +519,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._pipeline_source: tuple[Path, bool] | None = None
         self._loading_edits = False
         self._import_cancelled = False
+        self._closed = False
         super().__init__(parent)
 
     def setup(self) -> None:
@@ -532,6 +533,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._import_timer = qt.QTimer(self.parent)
         self._import_timer.setInterval(50)
         self._import_timer.timeout.connect(self._finish_import)
+        slicer.app.connect("aboutToQuit()", self.cleanup)
 
         self.dicom_button = qt.QPushButton("Открыть папку DICOM…")
         self.dicom_button.clicked.connect(self._choose_dicom)
@@ -700,9 +702,13 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def cleanup(self) -> None:
         """Release parameter bindings, import resources and scene observers."""
-        self._cancel_import()
+        if self._closed:
+            return
+        self._closed = True
+        slicer.app.disconnect("aboutToQuit()", self.cleanup)
         self._import_timer.stop()
-        self._import_executor.shutdown(wait=False, cancel_futures=True)
+        self._job_cancel.set()
+        self._import_executor.shutdown(wait=True, cancel_futures=True)
         self._import = None
         self._reference_volume = None
         self.exit()
