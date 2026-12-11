@@ -20,8 +20,8 @@ from pydicom.pixels.utils import pixel_array
 from pydicom.uid import UID, CTImageStorage, MediaStorageDirectoryStorage
 
 from ct3d.core.case import CaseDirectory
-from ct3d.core.grid import _ImageGetters
-from ct3d.core.models import Volume
+from ct3d.core.grid import Grid, _ImageGetters
+from ct3d.core.models import Volume, VolumeMetadata
 from ct3d.io.anonymize import CT_HEADER_TAGS, anonymize_ct_header
 
 # Absolute tolerances for rounded DICOM decimal strings.
@@ -282,9 +282,23 @@ def _load_dicom_files(paths: list[Path]) -> Volume:
     return Volume(image)
 
 
-def _write_nifti(volume: Volume, path: Path) -> None:
-    """Write int16 HU and verify the NIfTI header in LPS mm."""
-    direction = volume.grid.direction
+def _check_nifti_grid(
+    source: Grid, image: _ImageGetters, *, error_message: str
+) -> None:
+    try:
+        saved = Grid.from_image(image)
+    except ValueError:
+        raise DicomGeometryError(error_message) from None
+    if not source.is_close(
+        saved, position_atol_mm=_POSITION_ATOL_MM, direction_atol=_DIRECTION_ATOL
+    ):
+        raise DicomGeometryError(error_message)
+
+
+def _write_nifti(volume: Volume, path: Path) -> Grid:
+    """Write int16 HU, verify the NIfTI header and return the source grid in LPS mm."""
+    grid = volume.grid
+    direction = grid.direction
     if not np.allclose(
         direction.T @ direction, np.eye(3), rtol=0, atol=_DIRECTION_ATOL
     ):
@@ -302,46 +316,38 @@ def _write_nifti(volume: Volume, path: Path) -> None:
             "Cannot write or read back 00_input/volume.nii.gz"
         ) from error
     # Inspect the saved header without allocating a second full CT volume.
-    source: _ImageGetters = volume.image
     if reader.GetPixelID() != sitk.sitkInt16:
         raise DicomReadError("The saved NIfTI volume is not scalar int16 HU")
-    if (
-        reader.GetSize() != source.GetSize()
-        or not np.allclose(
-            reader.GetOrigin(), source.GetOrigin(), rtol=0, atol=_POSITION_ATOL_MM
-        )
-        or not np.allclose(
-            reader.GetSpacing(), source.GetSpacing(), rtol=0, atol=_POSITION_ATOL_MM
-        )
-        or not np.allclose(
-            reader.GetDirection(), source.GetDirection(), rtol=0, atol=_DIRECTION_ATOL
-        )
-    ):
-        raise DicomGeometryError("The saved NIfTI volume changes the CT grid")
+    _check_nifti_grid(
+        grid, reader, error_message="The saved NIfTI volume changes the CT grid"
+    )
+    return grid
 
 
 def import_dicom_series(
-    directory: str | Path, *, root: str | Path = "cases"
+    directory: str | Path, *, root: str | Path = "cases", profile: str | None = None
 ) -> CaseDirectory:
     """Create a pseudonymous case and publish its scalar int16 CT in LPS mm.
 
     The manifest identifies the published NIfTI run. A copy of the imported
     volume is also available at 00_input/volume.nii.gz. Sources are read only.
+    The optional processing profile is recorded as provenance for this run.
     Raises DicomSeriesError for invalid or unsupported input, including a
     grid whose direction the NIfTI writer would change. I/O errors propagate.
     """
     paths = _list_files(Path(directory))
     case = CaseDirectory(root=root)
 
-    def write_volume(workspace: Path) -> None:
-        _write_nifti(_load_dicom_files(paths), workspace / _VOLUME_FILENAME)
+    def write_volume(workspace: Path) -> Grid:
+        return _write_nifti(_load_dicom_files(paths), workspace / _VOLUME_FILENAME)
 
     run_directory = case.run_stage(
         "00_input",
         write_volume,
-        version="2",
+        version="3",
         inputs={f"file_{index}": path for index, path in enumerate(paths, start=1)},
         parameters={},
+        profile=profile,
     )
     input_directory = run_directory.parent
     # Install the copy in the fresh case only after it has been fully written.
@@ -356,3 +362,43 @@ def import_dicom_series(
             os.fsync(destination.fileno())
         temporary_volume.rename(input_directory / _VOLUME_FILENAME)
     return case
+
+
+def load_case_volume(case: CaseDirectory) -> Volume:
+    """Reload the current imported CT volume, with geometry in LPS mm.
+
+    Check the NIfTI against the manifest and restore the original precision.
+    Legacy imported runs use the NIfTI geometry. Raises DicomReadError for
+    missing or invalid CT data and DicomGeometryError for invalid geometry
+    or a mismatch. Manifest errors propagate.
+    """
+    manifest = case.read_manifest()
+    history = manifest.stages.get("00_input")
+    if history is None:
+        raise DicomReadError("The case has no published CT volume")
+    run = next(run for run in history.runs if run.run_id == history.current)
+    if _VOLUME_FILENAME not in run.outputs:
+        raise DicomReadError("The current input run has no published CT volume")
+    path = case.path / "00_input" / run.run_id / _VOLUME_FILENAME
+    try:
+        image = sitk.ReadImage(str(path))
+        volume = Volume(image, VolumeMetadata(case_id=manifest.case_id))
+    except (RuntimeError, ValueError):
+        raise DicomReadError("Cannot load the published int16 CT volume") from None
+
+    if run.geometry is None:
+        try:
+            Grid.from_image(image)
+        except ValueError:
+            raise DicomGeometryError("The saved NIfTI grid is invalid") from None
+    else:
+        grid = run.geometry.to_grid()
+        _check_nifti_grid(
+            grid, image, error_message="The saved NIfTI grid differs from the manifest"
+        )
+        geometry: _ImageGeometrySetters = image
+        # SimpleITK spacing is in (x, y, z) order, unlike Grid.spacing.
+        geometry.SetSpacing(grid.spacing[::-1])
+        geometry.SetOrigin(grid.origin)
+        geometry.SetDirection(tuple(grid.direction.ravel()))
+    return volume

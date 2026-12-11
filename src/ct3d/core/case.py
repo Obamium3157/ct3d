@@ -13,10 +13,12 @@ from uuid import uuid4
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from .cache import hash_inputs, stage_cache_key
+from .grid import Grid
 from .manifest import (
     CASE_ID_PATTERN,
     MANIFEST_SCHEMA_VERSION,
     CaseManifest,
+    GridMetadata,
     ManifestError,
     Stage,
     StageHistory,
@@ -77,7 +79,7 @@ class CaseDirectory:
     def run_stage(
         self,
         stage: Stage,
-        writer: Callable[[Path], None],
+        writer: Callable[[Path], Grid | None],
         *,
         version: str,
         inputs: Mapping[str, Path],
@@ -89,7 +91,8 @@ class CaseDirectory:
 
         Input keys are logical names. Only the import stage accepts external
         files. The writer must close its outputs before returning and write
-        only anonymized artifacts into the supplied temporary directory.
+        only anonymized artifacts into the supplied temporary directory. It
+        may return the primary output's Grid in LPS mm for the manifest.
         Set force to publish a new run for the same key. Invalid stage data
         raises ValueError, and writer and I/O errors propagate.
         """
@@ -113,7 +116,7 @@ class CaseDirectory:
         stage_dir = self.path / stage
         with TemporaryDirectory(prefix=".pending-", dir=stage_dir) as temporary:
             workspace = Path(temporary)
-            writer(workspace)
+            grid = writer(workspace)
             outputs = []
             for path in workspace.rglob("*"):
                 if path.is_symlink() or path.resolve() != path:
@@ -136,6 +139,7 @@ class CaseDirectory:
                 input_hashes=input_hashes,
                 cache_key=key,
                 outputs=sorted(outputs),
+                geometry=GridMetadata.from_grid(grid) if grid is not None else None,
             )
             with self._locked():
                 manifest = self._load_manifest()

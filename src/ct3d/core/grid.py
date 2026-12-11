@@ -70,13 +70,31 @@ class Grid:
             and np.array_equal(self.direction, other.direction)
         )
 
+    def is_close(
+        self, other: "Grid", *, position_atol_mm: float, direction_atol: float
+    ) -> bool:
+        """Compare grids in LPS mm, allowing absolute serialization rounding.
+
+        Sizes must match in (z, y, x) order. The position tolerance applies
+        to spacing and origin in mm. Direction entries are dimensionless.
+        """
+        return (
+            self.size == other.size
+            and np.allclose(self.spacing, other.spacing, rtol=0, atol=position_atol_mm)
+            and np.allclose(self.origin, other.origin, rtol=0, atol=position_atol_mm)
+            and np.allclose(
+                self.direction, other.direction, rtol=0, atol=direction_atol
+            )
+        )
+
     @classmethod
-    def from_image(cls, image: sitk.Image) -> "Grid":
+    def from_image(cls, image: sitk.Image | _ImageGetters) -> "Grid":
         """Read a 3D SimpleITK image's LPS geometry in mm.
 
         Reorder size and spacing from SimpleITK's (x, y, z) to NumPy's
         (z, y, x). Preserve the SimpleITK axis order for origin and direction.
 
+        Also accepts an image header reader after it has read the header.
         Raises ValueError if the image is not 3D or its geometry is invalid.
         """
         getters: _ImageGetters = image
