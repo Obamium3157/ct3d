@@ -1,5 +1,6 @@
 """3D Slicer interface for the CT3D research toolkit."""
 
+import logging
 from collections.abc import Callable
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -23,15 +24,16 @@ if TYPE_CHECKING:
     from ct3d.core.config import PipelineConfig
     from ct3d.core.grid import Grid
     from ct3d.core.models import Volume
+    from ct3d.pipeline import PipelineMessage
 
 _PIPELINE_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "pipeline.yaml"
 _STRUCTURES_CONFIG = _PIPELINE_CONFIG.with_name("structures.yaml")
 _DISCLAIMER = "Исследовательский и учебный инструмент. Не медицинское изделие."
 _AUTO_SOURCE = "CT3D.AutoLabelsPath"
 _PIPELINE_PHASES = {
-    "00_input": "Импорт КТ в кейс…",
-    "00_preparation": "Подготовка рабочего объёма…",
-    "01_segmentation": "Автоматическая сегментация…",
+    "00_input": (0, "Импорт КТ в кейс"),
+    "00_preparation": (1, "Подготовка рабочего объёма"),
+    "01_segmentation": (2, "Автоматическая сегментация"),
 }
 
 
@@ -110,6 +112,7 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
         profile: Literal["debug", "standard", "cpu"],
         cancelled: Event,
         progress: Callable[[str], None],
+        message: Callable[["PipelineMessage"], None],
     ) -> Path:
         """Run the case pipeline from a worker without touching the MRML scene."""
         from ct3d.core.config import load_structures_config
@@ -124,6 +127,7 @@ class CT3DPlannerLogic(ScriptedLoadableModuleLogic):
             profile=profile,
             cancelled=cancelled,
             progress=progress,
+            message=message,
         )
 
     @staticmethod
@@ -338,7 +342,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._reference_volume: slicer.vtkMRMLScalarVolumeNode | None = None
         self._save_cancel: Event | None = None
         self._pipeline_cancel: Event | None = None
-        self._pipeline_events: SimpleQueue[str] = SimpleQueue()
+        self._pipeline_events: SimpleQueue[str | PipelineMessage] = SimpleQueue()
         self._pipeline_source: tuple[Path, bool] | None = None
         self._loading_edits = False
         self._import_cancelled = False
@@ -390,11 +394,25 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.pipeline_button = qt.QPushButton("Запустить обработку…")
         self.pipeline_button.clicked.connect(self._start_pipeline)
         form.addRow(self.pipeline_button)
+        self.pipeline_progress = qt.QProgressBar()
+        self.pipeline_progress.setRange(0, len(_PIPELINE_PHASES))
+        self.pipeline_progress.setAccessibleName("Прогресс обработки")
+        self.pipeline_progress.setFormat("%v / %m")
+        self.pipeline_progress.hide()
+        form.addRow(self.pipeline_progress)
         self.pipeline_status = qt.QLabel()
         self.pipeline_status.wordWrap = True
         self.pipeline_status.setTextFormat(qt.Qt.PlainText)
         self.pipeline_status.setTextInteractionFlags(qt.Qt.TextSelectableByMouse)
         form.addRow(self.pipeline_status)
+        self.pipeline_warnings = qt.QLabel()
+        self.pipeline_error = qt.QLabel()
+        for label in (self.pipeline_warnings, self.pipeline_error):
+            label.wordWrap = True
+            label.setTextFormat(qt.Qt.PlainText)
+            label.setTextInteractionFlags(qt.Qt.TextSelectableByMouse)
+            label.hide()
+            form.addRow(label)
         self._pipeline_config = self._load_pipeline_config()
 
         self.import_progress = qt.QProgressBar()
@@ -563,6 +581,11 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._pipeline_cancel = Event()
         self._pipeline_events = SimpleQueue()
         self.pipeline_status.text = "Запуск обработки…"
+        self.pipeline_progress.setValue(0)
+        self.pipeline_progress.show()
+        for label in (self.pipeline_warnings, self.pipeline_error):
+            label.clear()
+            label.hide()
         self._import = self._import_executor.submit(
             self.logic.run_pipeline,
             source,
@@ -571,6 +594,7 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self._pipeline_config,
             self.pipeline_profile.currentText,
             self._pipeline_cancel,
+            self._pipeline_events.put,
             self._pipeline_events.put,
         )
         self._show_import_progress()
@@ -703,7 +727,8 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             if self._save_cancel is not None
             else "Отменить импорт"
         )
-        self.import_progress.show()
+        if self._pipeline_cancel is None:
+            self.import_progress.show()
         self.cancel_import_button.show()
         self._import_timer.start()
 
@@ -720,15 +745,29 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def _finish_import(self) -> None:
         future = self._import
+        # If finished, all notifications are already available to drain.
+        finished = future is not None and future.done()
         processing = self._pipeline_cancel is not None
-        if processing and not self._import_cancelled:
+        if processing:
             while True:
                 try:
-                    stage = self._pipeline_events.get_nowait()
+                    event = self._pipeline_events.get_nowait()
                 except Empty:
                     break
-                self.pipeline_status.text = _PIPELINE_PHASES[stage]
-        if future is None or not future.done():
+                if isinstance(event, str):
+                    completed, title = _PIPELINE_PHASES[event]
+                    self.pipeline_progress.setValue(completed)
+                    if not self._import_cancelled:
+                        self.pipeline_status.text = f"Этап {completed + 1}. {title}"
+                elif event.level == "warning":
+                    label = self.pipeline_warnings
+                    warning = f"Предупреждение. {event.text}"
+                    label.text = "\n".join(filter(None, (label.text, warning)))
+                    label.show()
+                else:
+                    self.pipeline_error.text = f"Ошибка. {event.text}"
+                    self.pipeline_error.show()
+        if future is None or not finished:
             return
         self._import_timer.stop()
         self._import = None
@@ -816,17 +855,25 @@ class CT3DPlannerWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             path = future.result()
         except CancelledError:
             self.pipeline_status.text = "Обработка отменена."
-        except (ImportError, ValueError, RuntimeError, OSError) as exc:
-            self.pipeline_status.text = (
-                "Обработка не завершена. Проверьте входную КТ, настройки "
-                "CT3D и доступ на запись в папку кейсов."
-            )
-            if isinstance(exc, RuntimeError):
-                from ct3d.segmentation import SegmentationError
-
-                if isinstance(exc, SegmentationError):
-                    self.pipeline_status.text = f"Ошибка сегментации. {exc}"
+        except Exception as exc:
+            if self.pipeline_error.text:
+                status = "Обработка не завершена."
+                if not self._import_cancelled:
+                    status = f"{self.pipeline_status.text}\n{status}"
+                self.pipeline_status.text = status
+            else:
+                self.pipeline_status.text = "Обработка не запущена."
+                # Failures before the case log opens are recorded by Slicer.
+                logging.getLogger(__name__).error(
+                    "CT3D pipeline setup failed (%s)", type(exc).__name__
+                )
+                self.pipeline_error.text = (
+                    "Ошибка запуска. Проверьте настройки CT3D и доступ на запись "
+                    "в папку кейсов. Подробности в журнале 3D Slicer."
+                )
+                self.pipeline_error.show()
         else:
+            self.pipeline_progress.setValue(len(_PIPELINE_PHASES))
             self.pipeline_status.text = f"Результат сохранён\n{path}"
 
     def _finish_segmentation(

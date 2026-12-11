@@ -325,18 +325,27 @@ def _write_nifti(volume: Volume, path: Path) -> Grid:
 
 
 def import_dicom_series(
-    directory: str | Path, *, root: str | Path = "cases", profile: str | None = None
+    directory: str | Path,
+    *,
+    root: str | Path = "cases",
+    profile: str | None = None,
+    case: CaseDirectory | None = None,
 ) -> CaseDirectory:
-    """Create a pseudonymous case and publish its scalar int16 CT in LPS mm.
+    """Publish scalar int16 CT in LPS mm in a new or preinitialized empty case.
 
     The manifest identifies the published NIfTI run. A copy of the imported
     volume is also available at 00_input/volume.nii.gz. Sources are read only.
     The optional processing profile is recorded as provenance for this run.
+    When `case` is absent, a new pseudonymous case is created under `root`.
     Raises DicomSeriesError for invalid or unsupported input, including a
-    grid whose direction the NIfTI writer would change. I/O errors propagate.
+    grid whose direction the NIfTI writer would change, and ValueError for
+    a case that already has published stages. I/O errors propagate.
     """
     paths = _list_files(Path(directory))
-    case = CaseDirectory(root=root)
+    if case is None:
+        case = CaseDirectory(root=root)
+    elif case.read_manifest().stages:
+        raise ValueError("DICOM import requires a case without published stages")
 
     def write_volume(workspace: Path) -> Grid:
         return _write_nifti(_load_dicom_files(paths), workspace / _VOLUME_FILENAME)

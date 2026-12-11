@@ -1,7 +1,9 @@
 """File-based processing of case artifacts."""
 
+import logging
 from collections.abc import Callable
 from concurrent.futures import CancelledError
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 from typing import Literal
@@ -22,14 +24,22 @@ from ct3d.core.config import (
 from ct3d.core.grid import Grid
 from ct3d.core.models import LabelMap, Volume, VolumeMetadata
 from ct3d.core.preparation import Roi, prepare_volume
-from ct3d.io.dicom_loader import import_dicom_series
-from ct3d.io.nifti_loader import load_nifti_labels, load_nifti_volume
+from ct3d.io.dicom_loader import DicomSeriesError, import_dicom_series
+from ct3d.io.nifti_loader import NiftiReadError, load_nifti_labels, load_nifti_volume
 from ct3d.postprocess.merge import UNCHANGED, compose
-from ct3d.segmentation import TotalSegmentator
+from ct3d.segmentation import SegmentationError, TotalSegmentator
 
 _VOLUME_FILE = "volume.nii.gz"
 _EDITS_FILE = "edits.nrrd"
 _EDITS_VERSION = "1"
+
+
+@dataclass(frozen=True)
+class PipelineMessage:
+    """A warning or error safe to display in the processing interface."""
+
+    level: Literal["warning", "error"]
+    text: str
 
 
 def run_pipeline(
@@ -42,59 +52,98 @@ def run_pipeline(
     profile: Literal["debug", "standard", "cpu"],
     cancelled: Event,
     progress: Callable[[str], None],
+    message: Callable[[PipelineMessage], None] | None = None,
 ) -> Path:
     """Import CT, prepare the LPS grid in mm and publish automatic segmentation.
 
     The result is the published auto_labels.nii.gz in a new case under root.
-    Callbacks receive stage names on the calling thread. Raises CancelledError
-    on cancellation. Completed stages remain available if a later stage fails.
+    Stage and message callbacks run on the calling thread. Diagnostics are
+    written to logs/pipeline.log in the case. Raises CancelledError on
+    cancellation. Completed stages remain available if a later stage fails.
     Input, configuration, segmentation and filesystem errors propagate.
     """
+    if cancelled.is_set():
+        raise CancelledError
+    case = CaseDirectory(root=root)
+    log_path = case.path / "logs" / "pipeline.log"
+    stage = "00_input"
+    logger = logging.Logger(__name__)
 
-    def begin(stage: str) -> None:
+    def begin(name: str) -> None:
+        nonlocal stage
         if cancelled.is_set():
             raise CancelledError
+        stage = name
+        logger.info("%s started", stage)
         progress(stage)
 
-    begin("00_input")
-    if dicom:
-        case = import_dicom_series(source, root=root, profile=profile)
-    else:
-        case = CaseDirectory(root=root)
+    def warn(text: str) -> None:
+        logger.warning("%s: %s", stage, text)
+        if message is not None:
+            message(PipelineMessage("warning", text))
 
-        def write_input(workspace: Path) -> Grid:
-            volume = load_nifti_volume(source)
-            if cancelled.is_set():
-                raise CancelledError
-            # Strip source metadata before publishing the CT voxels and grid.
-            # SimpleITK's generated metadata methods have no annotations.
-            for key in volume.image.GetMetaDataKeys():  # type: ignore[no-untyped-call]
-                volume.image.EraseMetaData(key)  # type: ignore[no-untyped-call]
-            sitk.WriteImage(volume.image, str(workspace / _VOLUME_FILE))
-            return volume.grid
+    def write_input(workspace: Path) -> Grid:
+        volume = load_nifti_volume(source)
+        if cancelled.is_set():
+            raise CancelledError
+        # Strip source metadata before publishing the CT voxels and grid.
+        # SimpleITK's generated metadata methods have no annotations.
+        for key in volume.image.GetMetaDataKeys():  # type: ignore[no-untyped-call]
+            volume.image.EraseMetaData(key)  # type: ignore[no-untyped-call]
+        sitk.WriteImage(volume.image, str(workspace / _VOLUME_FILE))
+        return volume.grid
 
-        case.run_stage(
-            "00_input",
-            write_input,
-            version="1",
-            inputs={"volume": source},
-            parameters={"format": "nifti"},
-            profile=profile,
-        )
+    with log_path.open("a", encoding="utf-8") as log:
+        handler = logging.StreamHandler(log)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logger.addHandler(handler)
+        try:
+            begin("00_input")
+            if dicom:
+                import_dicom_series(source, case=case, profile=profile)
+            else:
+                case.run_stage(
+                    "00_input",
+                    write_input,
+                    version="1",
+                    inputs={"volume": source},
+                    parameters={"format": "nifti"},
+                    profile=profile,
+                )
+            begin("00_preparation")
+            prepare_working_volume(case, config=config, profile=profile)
 
-    begin("00_preparation")
-    prepare_working_volume(case, config=config, profile=profile)
-
-    begin("01_segmentation")
-    segmenter = TotalSegmentator(
-        case, config=config, ontology=structures, profile=profile, cancelled=cancelled
-    )
-    names = [
-        name
-        for name, item in structures.structures.items()
-        if segmenter.name in item.sources
-    ]
-    return segmenter.segment_case(names) / "auto_labels.nii.gz"
+            begin("01_segmentation")
+            segmenter = TotalSegmentator(
+                case,
+                config=config,
+                ontology=structures,
+                profile=profile,
+                cancelled=cancelled,
+                warning=warn,
+            )
+            names = [
+                name
+                for name, item in structures.structures.items()
+                if segmenter.name in item.sources
+            ]
+            result = segmenter.segment_case(names) / "auto_labels.nii.gz"
+        except CancelledError:
+            logger.info("%s cancelled", stage)
+            raise
+        except Exception as error:
+            # Library and filesystem exceptions can contain identifying input paths.
+            detail = type(error).__name__
+            if isinstance(error, (DicomSeriesError, NiftiReadError, SegmentationError)):
+                detail = str(error)
+            elif isinstance(error, OSError):
+                detail = f"{detail} (errno={error.errno})"
+            logger.error("%s: %s", stage, detail)
+            if message is not None:
+                message(PipelineMessage("error", f"{detail}\n{log_path}"))
+            raise
+        logger.info("Pipeline completed")
+        return result
 
 
 def prepare_working_volume(

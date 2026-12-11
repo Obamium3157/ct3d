@@ -75,9 +75,11 @@ class TotalSegmentator:
         python: Path | None = None,
         weights_dir: Path | None = None,
         cancelled: Event | None = None,
+        warning: Callable[[str], None] | None = None,
     ) -> None:
         self._case = case
         self._cancelled = cancelled
+        self._warning = warning
         config = config if config is not None else load_pipeline_config()
         self._ontology = ontology if ontology is not None else load_structures_config()
         self._profile = profile if profile is not None else config.default_profile
@@ -236,6 +238,12 @@ class TotalSegmentator:
                 logging.Formatter("%(asctime)s %(levelname)s %(message)s")
             )
             logger.addHandler(handler)
+
+            def warn(message: str) -> None:
+                logger.warning("%s", message)
+                if self._warning is not None:
+                    self._warning(message)
+
             reader_factory: Callable[[], _HeaderReader] = sitk.ImageFileReader
             reader = reader_factory()
             reader.SetFileName(str(source))
@@ -275,16 +283,15 @@ class TotalSegmentator:
                                 status, output, reader, mapping, known_sources
                             )
                             break
-                    logger.warning(
-                        "GPU ran out of memory (exit %d). Retrying on CPU. "
-                        "This may take longer.",
-                        status,
+                    warn(
+                        f"GPU ran out of memory (exit {status}). Retrying on CPU. "
+                        "This may take longer."
                     )
                     device = "cpu"
                 if device == "gpu" and report.device == "cpu":
-                    logger.warning("No usable GPU. CPU inference may take longer.")
+                    warn("No usable GPU. CPU inference may take longer.")
                 if unknown:
-                    logger.warning("Skipping unknown model label IDs: %s", unknown)
+                    warn(f"Skipping unknown model label IDs: {unknown}")
                 logger.info("Completed on %s", report.device)
             except (OSError, RuntimeError, ValueError) as error:
                 message = (

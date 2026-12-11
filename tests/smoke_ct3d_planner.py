@@ -68,16 +68,32 @@ def choose_edit_version(widget, version: str) -> None:
 
 
 def check_pipeline(widget, source: Path, root: Path) -> None:
+    advance = Event()
     release = Event()
     mask = root / "case_example" / "01_segmentation" / "run" / "auto_labels.nii.gz"
 
-    def run_pipeline(path, dicom, output, config, profile, cancelled, progress):
+    from ct3d.pipeline import PipelineMessage
+
+    def run_pipeline(
+        path, dicom, output, config, profile, cancelled, progress, message
+    ):
         assert (path, dicom, output, profile) == (source, False, root, "cpu")
         assert config.profiles.cpu.device == "cpu"
+        progress("00_input")
+        assert advance.wait(5)
+        progress("00_preparation")
         progress("01_segmentation")
+        message(PipelineMessage("warning", "Synthetic warning"))
         assert release.wait(5)
         assert not cancelled.is_set()
         return mask
+
+    def wait_for_stage(title: str) -> None:
+        deadline = monotonic() + 4
+        while title not in widget.pipeline_status.text and monotonic() < deadline:
+            slicer.app.processEvents()
+            sleep(0.01)
+        assert title in widget.pipeline_status.text
 
     with patch.object(widget.logic, "run_pipeline", side_effect=run_pipeline):
         with patch("qt.QFileDialog") as dialog:
@@ -92,12 +108,34 @@ def check_pipeline(widget, source: Path, root: Path) -> None:
         try:
             assert not widget.pipeline_button.enabled
             assert widget.cancel_import_button.visible
-            QTimer.singleShot(0, release.set)
+            assert widget.pipeline_progress.visible
+            wait_for_stage("Импорт КТ")
+            assert widget.pipeline_progress.value == 0
+            advance.set()
+            wait_for_stage("Автоматическая сегментация")
+            assert widget.pipeline_progress.value == 2
+            assert "Synthetic warning" in widget.pipeline_warnings.text
         finally:
-            wait_for_import(widget)
+            advance.set()
             release.set()
+            wait_for_import(widget)
         assert widget.pipeline_button.enabled
         assert str(mask) in widget.pipeline_status.text
+        assert widget.pipeline_progress.value == widget.pipeline_progress.maximum == 3
+        assert widget.pipeline_warnings.visible
+
+    with patch("qt.QFileDialog") as dialog:
+        dialog.getOpenFileName.return_value = str(root / "missing.nii")
+        dialog.getExistingDirectory.return_value = str(root)
+        widget.pipeline_nifti_button.click()
+        widget.pipeline_button.click()
+        wait_for_import(widget)
+    assert widget.pipeline_error.visible
+    assert not widget.pipeline_warnings.visible
+    assert widget.pipeline_progress.value == 0
+    assert "Импорт КТ" in widget.pipeline_status.text
+    log_path = Path(widget.pipeline_error.text.splitlines()[-1])
+    assert "ERROR 00_input:" in log_path.read_text(encoding="utf-8")
 
 
 def check_import(

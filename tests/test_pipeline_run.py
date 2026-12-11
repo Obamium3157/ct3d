@@ -11,7 +11,8 @@ import SimpleITK as sitk
 from ct3d import pipeline
 from ct3d.core.case import CaseDirectory
 from ct3d.core.config import load_pipeline_config, load_structures_config
-from ct3d.segmentation import Provenance, TotalSegmentator, totalseg
+from ct3d.io.dicom_loader import DicomReadError
+from ct3d.segmentation import Provenance, SegmentationError, TotalSegmentator, totalseg
 
 _FAKE_WORKER = """
 import json
@@ -21,7 +22,9 @@ import SimpleITK as sitk
 
 args = sys.argv
 assert '--force_split' in args and '--roi_subset' in args
-assert '--fast' not in args and args[args.index('--device') + 1] == 'cpu'
+assert '--fast' not in args
+if args[args.index('--device') + 1] == 'gpu':
+    sys.exit(75)
 classes = dict(enumerate(args[args.index('--structures') + 1:args.index('-i')], 1))
 volume = sitk.ReadImage(args[args.index('-i') + 1])
 assert volume.GetSpacing() == (1.5, 1.5, 1.5)
@@ -52,6 +55,7 @@ def test_pipeline_publishes_case_and_cancels_worker(tmp_path, monkeypatch) -> No
     original_bytes = source.read_bytes()
     root = tmp_path / "cases"
     stages: list[str] = []
+    messages: list[pipeline.PipelineMessage] = []
     cancelled = Event()
     run = partial(
         pipeline.run_pipeline,
@@ -60,9 +64,10 @@ def test_pipeline_publishes_case_and_cancels_worker(tmp_path, monkeypatch) -> No
         root=root,
         config=load_pipeline_config(),
         structures=load_structures_config(),
-        profile="cpu",
+        profile="standard",
         cancelled=cancelled,
         progress=stages.append,
+        message=messages.append,
     )
 
     mask = run()
@@ -70,7 +75,15 @@ def test_pipeline_publishes_case_and_cancels_worker(tmp_path, monkeypatch) -> No
     assert stages == ["00_input", "00_preparation", "01_segmentation"]
     case = CaseDirectory(mask.parents[2].name, root=root)
     manifest = case.read_manifest()
-    assert all(history.runs[0].profile == "cpu" for history in manifest.stages.values())
+    assert all(
+        history.runs[0].profile == "standard" for history in manifest.stages.values()
+    )
+    (warning,) = messages
+    assert warning.level == "warning"
+    assert "Retrying on CPU" in warning.text
+    log = (case.path / "logs" / "pipeline.log").read_text(encoding="utf-8")
+    assert f"WARNING 01_segmentation: {warning.text}" in log
+    assert "Pipeline completed" in log
     assert (
         mask
         == case.path
@@ -83,7 +96,7 @@ def test_pipeline_publishes_case_and_cancels_worker(tmp_path, monkeypatch) -> No
         Provenance.model_validate_json(
             mask.with_name("provenance.json").read_bytes()
         ).profile
-        == "cpu"
+        == "standard"
     )
     assert source.read_bytes() == original_bytes
     assert source.name not in (case.path / "manifest.json").read_text(encoding="utf-8")
@@ -115,3 +128,43 @@ def test_pipeline_publishes_case_and_cancels_worker(tmp_path, monkeypatch) -> No
 
     assert list(root.glob("*/01_segmentation/*/auto_labels.nii.gz")) == [mask]
     assert not list(root.glob("*/01_segmentation/.pending-*"))
+    assert messages == [warning]
+
+    cancelled.clear()
+    worker.write_text("raise SystemExit(4)\n", encoding="utf-8")
+    with pytest.raises(SegmentationError, match="exited with code 4"):
+        run()
+    failure = messages[-1]
+    assert failure.level == "error"
+    detail, log_path = failure.text.splitlines()
+    assert "exited with code 4" in detail
+    assert f"ERROR 01_segmentation: {detail}" in Path(log_path).read_text(
+        encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize(("dicom", "error"), [(True, DicomReadError), (False, OSError)])
+def test_pipeline_logs_import_failure_without_source_path(tmp_path, dicom, error):
+    source = tmp_path / "synthetic-missing-input.nii.gz"
+    messages: list[pipeline.PipelineMessage] = []
+    stages: list[str] = []
+    with pytest.raises(error):
+        pipeline.run_pipeline(
+            source,
+            dicom=dicom,
+            root=tmp_path / "cases",
+            config=load_pipeline_config(),
+            structures=load_structures_config(),
+            profile="cpu",
+            cancelled=Event(),
+            progress=stages.append,
+            message=messages.append,
+        )
+    assert stages == ["00_input"]
+    (failure,) = messages
+    assert failure.level == "error"
+    detail, log_path = failure.text.splitlines()
+    log = Path(log_path).read_text(encoding="utf-8")
+    assert f"ERROR 00_input: {detail}" in log
+    assert source.name not in log
+    assert source.name not in failure.text
