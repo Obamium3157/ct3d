@@ -5,6 +5,7 @@ import pytest
 import SimpleITK as sitk
 
 from ct3d.core.case import CaseDirectory
+from ct3d.core.config import PipelineConfig, load_pipeline_config
 from ct3d.core.models import LabelMap, Volume
 from ct3d.core.preparation import Roi, prepare_volume, resample_labels
 from ct3d.pipeline import prepare_working_volume
@@ -118,6 +119,7 @@ def test_case_preparation_publishes_and_caches_roi(
     manifest = reopened.read_manifest()
     published = manifest.stages["00_preparation"]
     assert published.current == run.name
+    assert published.runs[0].version == "2"
     assert published.runs[0].profile == "standard"
     assert published.runs[0].parameters == {
         "source_run_id": source_run.name,
@@ -135,3 +137,55 @@ def test_case_preparation_publishes_and_caches_roi(
     np.testing.assert_allclose(
         result.grid.direction, expected.grid.direction, atol=1e-6
     )
+
+
+def test_case_roi_matches_full_volume_on_oblique_input_boundary(
+    tmp_path: Path,
+) -> None:
+    case = CaseDirectory(root=tmp_path)
+    image = sitk.GetImageFromArray(np.full((4, 10, 2), 100, dtype=np.int16))
+    image.SetSpacing((1.0, 1.0, 3.0))
+    image.SetOrigin((10.0, -20.0, 30.0))
+    image.SetDirection((0.8, -0.6, 0.0, 0.6, 0.8, 0.0, 0.0, 0.0, 1.0))
+
+    def write_volume(directory: Path) -> None:
+        sitk.WriteImage(image, str(directory / "volume.nii.gz"))
+
+    case.run_stage("00_input", write_volume, version="1", inputs={}, parameters={})
+    full = prepare_working_volume(case)
+    crop = prepare_working_volume(case, Roi((0, 3, 0), (2, 1, 2)))
+    full_pixels = sitk.GetArrayFromImage(sitk.ReadImage(str(full / "volume.nii.gz")))
+    crop_pixels = sitk.GetArrayFromImage(sitk.ReadImage(str(crop / "volume.nii.gz")))
+
+    # The second working sample is at source index 1.5, the excluded upper edge.
+    np.testing.assert_array_equal(crop_pixels, [[[100, -1024]], [[100, -1024]]])
+    np.testing.assert_array_equal(crop_pixels, full_pixels[:2, 3:4, :2])
+
+
+def test_case_rejects_oversized_working_grid_but_allows_small_roi(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = CaseDirectory(root=tmp_path)
+    image = sitk.Image([256, 256, 256], sitk.sitkInt16)
+
+    def write_volume(directory: Path) -> None:
+        sitk.WriteImage(image, str(directory / "volume.nii.gz"))
+
+    case.run_stage("00_input", write_volume, version="1", inputs={}, parameters={})
+    settings = load_pipeline_config().model_dump()
+    settings["profiles"]["standard"]["spacing_mm"] = 0.1
+    config = PipelineConfig.model_validate(settings)
+
+    def unexpected_resample(*args: object, **kwargs: object) -> None:
+        pytest.fail("oversized grid reached the resampling code")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sitk, "Resample", unexpected_resample)
+        patch.setattr(sitk, "GetArrayViewFromImage", unexpected_resample)
+        with pytest.raises(ValueError, match="10 GB RAM.*ROI"):
+            prepare_working_volume(case, config=config)
+    assert "00_preparation" not in case.read_manifest().stages
+
+    crop = prepare_working_volume(case, Roi((0, 0, 0), (2, 3, 4)), config=config)
+    assert sitk.ReadImage(str(crop / "volume.nii.gz")).GetSize() == (4, 3, 2)
